@@ -39,7 +39,8 @@ permissions:
 
 jobs:
   validate:
-    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    # Runs on EVERY event (including tag pushes): the publish job needs it, and
+    # a skipped needed job would silently skip publish too.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
