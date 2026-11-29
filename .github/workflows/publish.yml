@@ -1,0 +1,130 @@
+# The phase-10 publishing pipeline for urmanac/hermes-agent (T-0037 phase 10).
+#
+#   validate — CHART-ONLY (deliberately: it must pass before the GHCR
+#              Private→Public flips exist — no kind job, no image pulls): the
+#              phase-9 lint variants (literal key -> chart-created Secret;
+#              existingSecret -> the placement path), the render guard as a
+#              NEGATIVE test (the bare defaults must FAIL — the upstream API
+#              server refuses to run without its bearer key), the
+#              securityContext shape (no runAsNonRoot — the s6 stage2 root
+#              window), kubeconform, and the LAN-address hygiene grep. The
+#              full kind rehearsal (kind-smoke.sh) runs manually — it needs
+#              docker + kind + the published public packages; wiring it into
+#              CI is a documented post-flip follow-up.
+#
+#   publish  — ONLY on a v<semver> tag push or an explicit workflow_dispatch:
+#              the tag version is asserted equal to Chart.yaml's version, the
+#              chart is packaged and pushed to the FLAT destination prefix
+#              oci://ghcr.io/urmanac (helm push appends the chart NAME, so the
+#              artifact lands at ghcr.io/urmanac/hermes-agent:<version> —
+#              package "hermes-agent"), then cosign signs it keylessly under
+#              the runner's OIDC identity and immediately verifies with the
+#              identity pinned to this repo+workflow. No image is built here:
+#              the chart consumes the upstream nousresearch/hermes-agent image.
+#
+# The chart carries the org.opencontainers.image.source annotation (Chart.yaml)
+# so GHCR links the package to this repo.
+
+name: publish
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    # Runs on EVERY event (including tag pushes): the publish job needs it, and
+    # a skipped needed job would silently skip publish too.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: lint (the key variants — the bare defaults fail by the guard's design)
+        run: |
+          helm lint . --set apiServer.key=phase9-kind-rehearsal-key-not-a-secret
+          helm lint . --set apiServer.existingSecret=hermes-prod
+      - name: install kubeconform
+        run: |
+          curl -fsSL -o /tmp/kubeconform.tgz \
+            https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
+          tar -xf /tmp/kubeconform.tgz -C /tmp kubeconform
+      - name: "template + kubeconform (literal-key variant; existingSecret variant; the guard is a NEGATIVE test)"
+        run: |
+          helm template rel . --set apiServer.key=phase9-kind-rehearsal-key-not-a-secret > /tmp/hermes-key.yaml
+          helm template rel . --set apiServer.existingSecret=hermes-prod > /tmp/hermes-ref.yaml
+          grep -q 'kind: Secret' /tmp/hermes-key.yaml
+          ! grep -q 'kind: Secret' /tmp/hermes-ref.yaml
+          if helm template rel . > /dev/null 2>&1; then
+            echo "::error::the render guard failed to fire — the bare defaults rendered without a key"
+            exit 1
+          fi
+          /tmp/kubeconform -strict -summary /tmp/hermes-key.yaml /tmp/hermes-ref.yaml
+      - name: securityContext shape (no runAsNonRoot on the hermes pod; seccomp kept; passthrough merges)
+        run: |
+          helm template rel . --set apiServer.key=k --show-only templates/deployment.yaml > /tmp/hermes-dep.yaml
+          ! grep -qE '^ *runAsNonRoot:' /tmp/hermes-dep.yaml
+          grep -q 'type: RuntimeDefault' /tmp/hermes-dep.yaml
+          helm template rel . --set apiServer.key=k \
+            --set securityContext.runAsUser=65532 --show-only templates/deployment.yaml \
+            | grep -A3 'securityContext:' | grep -q 'runAsUser: 65532'
+      - name: LAN-address hygiene (no RFC1918-shaped address in any phase-9 public artifact)
+        run: |
+          ! grep -RInE '\b(10|172|192)\.[0-9]+\.[0-9]+\.[0-9]+\b' \
+            Chart.yaml values.yaml templates README.md .github/workflows/publish.yml
+
+  publish:
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch'
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: resolve the version (tag-derived, or Chart.yaml on dispatch)
+        run: |
+          CHART_VER=$(awk '/^version:/ {print $2}' Chart.yaml | tr -d '"')
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            VER="${GITHUB_REF_NAME#v}"
+            [ "$VER" = "$CHART_VER" ] || { echo "tag $GITHUB_REF_NAME != Chart.yaml version $CHART_VER"; exit 1; }
+          else
+            VER="$CHART_VER"
+          fi
+          echo "VER=$VER" | tee -a "$GITHUB_ENV"
+      - name: log in to ghcr.io
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+      - name: package and push the chart
+        run: |
+          helm package .
+          helm push "hermes-agent-${VER}.tgz" oci://ghcr.io/urmanac 2>&1 | tee /tmp/chart-push.log
+          DIGEST=$(grep -oE 'sha256:[a-f0-9]+' /tmp/chart-push.log | tail -1)
+          [ -n "$DIGEST" ] && echo "CHART_DIGEST=$DIGEST" | tee -a "$GITHUB_ENV" \
+            || { echo 'helm push printed no digest'; exit 1; }
+      - uses: sigstore/cosign-installer@v3
+      - name: cosign keyless sign (the workflow's OIDC identity)
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | cosign login ghcr.io -u "${{ github.actor }}" --password-stdin
+          cosign sign --yes "ghcr.io/urmanac/hermes-agent@${CHART_DIGEST}"
+      - name: cosign verify receipt (identity pinned to this repo+workflow)
+        run: |
+          cosign verify \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp \
+              '^https://github.com/urmanac/hermes-agent/\.github/workflows/publish\.yml@refs/(tags/v|heads/main)' \
+            "ghcr.io/urmanac/hermes-agent@${CHART_DIGEST}" | tee "${GITHUB_STEP_SUMMARY}"
