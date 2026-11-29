@@ -110,14 +110,21 @@ jobs:
       - name: package and push the chart
         run: |
           helm package .
-          helm push "hermes-agent-${VER}.tgz" oci://ghcr.io/urmanac
+          helm push "hermes-agent-${VER}.tgz" oci://ghcr.io/urmanac 2>&1 | tee /tmp/chart-push.log
+          DIGEST=$(grep -oE 'sha256:[a-f0-9]+' /tmp/chart-push.log | tail -1)
+          [ -n "$DIGEST" ] && echo "CHART_DIGEST=$DIGEST" | tee -a "$GITHUB_ENV" \
+            || { echo 'helm push printed no digest'; exit 1; }
       - uses: sigstore/cosign-installer@v3
       - name: cosign keyless sign (the workflow's OIDC identity)
-        run: cosign sign --yes "ghcr.io/urmanac/hermes-agent:${VER}"
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | cosign login ghcr.io -u "${{ github.actor }}" --password-stdin
+          cosign sign --yes "ghcr.io/urmanac/hermes-agent@${CHART_DIGEST}"
       - name: cosign verify receipt (identity pinned to this repo+workflow)
         run: |
           cosign verify \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity-regexp \
               '^https://github.com/urmanac/hermes-agent/\.github/workflows/publish\.yml@refs/(tags/v|heads/main)' \
-            "ghcr.io/urmanac/hermes-agent:${VER}" | tee "${GITHUB_STEP_SUMMARY}"
+            "ghcr.io/urmanac/hermes-agent@${CHART_DIGEST}" | tee "${GITHUB_STEP_SUMMARY}"
