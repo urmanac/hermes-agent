@@ -1,5 +1,5 @@
-# Default values for the hermes-agent chart (T-0037 phase 9).
-# The chart consumes the UPSTREAM image — nothing is built in this phase.
+# Default values for the hermes-agent chart.
+# The chart consumes the UPSTREAM image — nothing is built here.
 # The upstream image is root-then-drop by design: s6-overlay's /init runs the
 # stage2 hook as root (UID remap, volume chown, first-boot seeding of
 # .env/config.yaml/SOUL.md, skills sync) and then every supervised service
@@ -11,10 +11,9 @@ fullnameOverride: ""
 
 image:
   # Upstream's semver-tagged multi-arch image (amd64 + arm64 manifest list).
-  # v0.23.4 was the `stable` digest on 2026-11-26 (manifest list
-  # sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f).
+  # v0.23.5 carries the managed scope that `config` (below) relies on.
   repository: nousresearch/hermes-agent
-  tag: "v0.23.4"
+  tag: "v0.23.5"
   pullPolicy: IfNotPresent
   # Pin by digest for exact deployments (digest wins over tag when set) —
   # upstream's own recommendation for deployments.
@@ -49,7 +48,7 @@ apiServer:
   #                    test string; NEVER a real credential in values)
   #   existingSecret:  the name of an existing Secret — its
   #                    existingSecretKey carries the key (the placement path;
-  #                    the secrets mechanism is the human's phase-12 decision)
+  #                    the secrets mechanism is the operator's decision)
   # A render guard fails the template when enabled but neither is set: the
   # API server refuses to run without a key upstream.
   key: ""
@@ -96,3 +95,26 @@ securityContext: {}
 # explicit `helm test`.
 test:
   enabled: true
+
+# Declarative Hermes config (upstream's managed scope). Rendered as
+# config.yaml into a ConfigMap mounted read-only at /etc/hermes-managed and
+# selected with HERMES_MANAGED_DIR. Hermes overlays these leaves on top of
+# $HERMES_HOME/config.yaml at every load: a pinned leaf wins, siblings stay
+# user-controlled, and `hermes config set` refuses a pinned key. Nothing is
+# written to the PVC, so it is idempotent by construction and a restore never
+# fights it. Empty (the default) renders no ConfigMap, no env var and no mount.
+# A change rolls the pod (checksum/config annotation).
+# Credentials never go here: write "${ENV_VAR}" and feed ENV_VAR from a Secret
+# via extraEnv. A render guard rejects a literal value under these key names
+# (case-insensitive, alone or as "<prefix>_<name>"): api_key, access_key,
+# secret_key, private_key, token, secret, password, credential(s); "", "none"
+# and "${VAR}" pass. An `authorization` key (an HTTP header) may also hold
+# "Bearer ${VAR}". It checks key names only; a secret under any other key
+# name is not caught.
+config: {}
+#  model:
+#    provider: custom
+#    default: inkling-2-mini-sq-10
+#    base_url: http://<engine-service>:8080/v1
+#    context_length: 262144
+#    api_key: ${HERMES_MODEL_API_KEY}

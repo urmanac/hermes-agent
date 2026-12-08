@@ -1,4 +1,4 @@
-# The phase-10 publishing pipeline for urmanac/hermes-agent (T-0037 phase 10).
+# The publishing pipeline for urmanac/hermes-agent.
 #
 #   validate — CHART-ONLY (deliberately: it must pass before the GHCR
 #              Private→Public flips exist — no kind job, no image pulls): the
@@ -7,7 +7,12 @@
 #              NEGATIVE test (the bare defaults must FAIL — the upstream API
 #              server refuses to run without its bearer key), the
 #              securityContext shape (no runAsNonRoot — the s6 stage2 root
-#              window), kubeconform, and the LAN-address hygiene grep. The
+#              window), kubeconform, the declarative config (managed scope:
+#              the empty default renders none of it; a declared config
+#              renders the ConfigMap, HERMES_MANAGED_DIR and checksum/config;
+#              the literal-credential guard fires on credential keys and only
+#              on them), the public-default hygiene grep (no Qwen model in the
+#              public chart) and the LAN-address hygiene grep. The
 #              full kind rehearsal (kind-smoke.sh) runs manually — it needs
 #              docker + kind + the published public packages; wiring it into
 #              CI is a documented post-flip follow-up.
@@ -75,10 +80,78 @@ jobs:
           helm template rel . --set apiServer.key=k \
             --set securityContext.runAsUser=65532 --show-only templates/deployment.yaml \
             | grep -A3 'securityContext:' | grep -q 'runAsUser: 65532'
-      - name: LAN-address hygiene (no RFC1918-shaped address in any phase-9 public artifact)
+      - name: declarative config (managed scope; the empty default renders none of it)
+        run: |
+          helm template rel . --set apiServer.key=k > /tmp/hermes-empty.yaml
+          if grep -qE 'kind: ConfigMap|HERMES_MANAGED_DIR|checksum/config|managed-config' /tmp/hermes-empty.yaml; then
+            echo "::error::the empty config default rendered managed-scope objects"
+            exit 1
+          fi
+          helm template rel . --set apiServer.key=k \
+            --set config.model.provider=custom \
+            --set config.model.default=inkling-2-mini-sq-10 \
+            --set config.model.base_url=http://engine:8080/v1 \
+            --set config.model.context_length=262144 \
+            --set-string 'config.model.api_key=${HERMES_MODEL_API_KEY}' > /tmp/hermes-cfg.yaml
+          grep -q 'kind: ConfigMap' /tmp/hermes-cfg.yaml
+          grep -q 'name: HERMES_MANAGED_DIR' /tmp/hermes-cfg.yaml
+          grep -q 'mountPath: /etc/hermes-managed' /tmp/hermes-cfg.yaml
+          grep -q 'checksum/config:' /tmp/hermes-cfg.yaml
+          grep -q 'context_length: 262144' /tmp/hermes-cfg.yaml
+          grep -qF 'api_key: ${HERMES_MODEL_API_KEY}' /tmp/hermes-cfg.yaml
+          /tmp/kubeconform -strict -summary /tmp/hermes-cfg.yaml
+      - name: literal-credential guard (negative and positive tests; the error never echoes the value)
+        run: |
+          # NEGATIVE: a literal under a credential key fails the render, and the
+          # message names the key path without the value.
+          for kv in config.model.api_key=literal-not-allowed \
+                    config.auxiliary.compression.API_KEY=literal-not-allowed \
+                    config.model.openai_api_key=literal-not-allowed \
+                    config.platforms.telegram.bot_token=literal-not-allowed \
+                    config.x.client_secret=literal-not-allowed \
+                    config.x.password=literal-not-allowed \
+                    config.providers.x.access_key=literal-not-allowed \
+                    config.x.private_key=literal-not-allowed \
+                    config.x.credentials=literal-not-allowed; do
+            if helm template rel . --set apiServer.key=k --set "$kv" > /tmp/guard.out 2>&1; then
+              echo "::error::the literal-credential guard failed to fire on ${kv%%=*}"
+              exit 1
+            fi
+            grep -qF "${kv%%=*} must not carry a literal credential" /tmp/guard.out
+            if grep -qF 'literal-not-allowed' /tmp/guard.out; then
+              echo "::error::the guard echoed the value for ${kv%%=*}"
+              exit 1
+            fi
+          done
+          # NEGATIVE: an HTTP Authorization header with a literal (the MCP
+          # server header shape) fails the same way.
+          for hv in 'Bearer literal-not-allowed' 'literal-not-allowed'; do
+            if helm template rel . --set apiServer.key=k \
+                --set-json "config.mcp_servers.t.headers={\"Authorization\":\"$hv\"}" > /tmp/guard.out 2>&1; then
+              echo "::error::the literal-credential guard failed to fire on headers.Authorization='${hv%% *} ...'"
+              exit 1
+            fi
+            grep -qF 'config.mcp_servers.t.headers.Authorization must not carry a literal credential' /tmp/guard.out
+            if grep -qF 'literal-not-allowed' /tmp/guard.out; then
+              echo "::error::the guard echoed the header value"
+              exit 1
+            fi
+          done
+          # POSITIVE: env refs, none and empty pass; keys that merely contain a
+          # credential word (max_tokens, tokenizer) are not credentials.
+          helm template rel . --set apiServer.key=k --set-string 'config.model.api_key=${HERMES_MODEL_API_KEY}' > /dev/null
+          helm template rel . --set apiServer.key=k --set config.model.api_key=none > /dev/null
+          helm template rel . --set apiServer.key=k --set config.model.max_tokens=4096 > /dev/null
+          helm template rel . --set apiServer.key=k --set config.model.tokenizer=x > /dev/null
+          helm template rel . --set apiServer.key=k \
+            --set-json 'config.mcp_servers.t.headers={"Authorization":"Bearer ${CHUDMAX_TICKETS_TOKEN}"}' > /dev/null
+      - name: public-default hygiene (the public chart never names a Qwen model)
+        run: |
+          ! grep -RIni 'qwen' Chart.yaml values.yaml templates README.md CHANGELOG.md
+      - name: LAN-address hygiene (no RFC1918-shaped address in any public chart artifact)
         run: |
           ! grep -RInE '\b(10|172|192)\.[0-9]+\.[0-9]+\.[0-9]+\b' \
-            Chart.yaml values.yaml templates README.md .github/workflows/publish.yml
+            Chart.yaml values.yaml templates README.md CHANGELOG.md .github/workflows/publish.yml
 
   publish:
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch'

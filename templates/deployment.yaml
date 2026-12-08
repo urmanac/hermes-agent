@@ -22,6 +22,11 @@ spec:
     metadata:
       labels:
         {{- include "hermes-agent.selectorLabels" . | nindent 8 }}
+      {{- if .Values.config }}
+      annotations:
+        # Roll the pod when the declared config changes (Recreate: one gateway).
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      {{- end }}
     spec:
       # No k8s API token, no RBAC: the agent has no cluster role here.
       automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
@@ -60,6 +65,12 @@ spec:
                   name: {{ include "hermes-agent.apiKeySecretName" . }}
                   key: {{ .Values.apiServer.existingSecretKey | default "API_SERVER_KEY" }}
             {{- end }}
+            {{- if .Values.config }}
+            # Upstream's managed-scope seam: Hermes reads config.yaml from this
+            # directory and overlays it on $HERMES_HOME/config.yaml.
+            - name: HERMES_MANAGED_DIR
+              value: {{ include "hermes-agent.managedDir" . }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -95,9 +106,19 @@ spec:
           volumeMounts:
             - name: home
               mountPath: /opt/data
+            {{- if .Values.config }}
+            - name: managed-config
+              mountPath: {{ include "hermes-agent.managedDir" . }}
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
         - name: home
           persistentVolumeClaim:
             claimName: {{ include "hermes-agent.fullname" . }}
+        {{- if .Values.config }}
+        - name: managed-config
+          configMap:
+            name: {{ include "hermes-agent.fullname" . }}-config
+        {{- end }}
