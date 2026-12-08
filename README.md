@@ -1,29 +1,31 @@
-# hermes-agent — the chudmax Hermes chart (T-0037 phase 9, published phase 10)
+# hermes-agent — the chudmax Hermes chart
 
-Our own minimal chart for the upstream `nousresearch/hermes-agent` image: one
-Deployment (`Recreate`), a persistent `HERMES_HOME` volume (`/opt/data`), and —
-the one exposed interface — the keyed OpenAI-compatible API server on :8642.
-Published from this repo (`urmanac/hermes-agent`) since the phase-10 split:
-on a `v<semver>` tag, CI packages and pushes the chart to
-`ghcr.io/urmanac/hermes-agent` and cosign-signs it keylessly under the workflow
-identity. The chart name already matched the split target, so publishing is a
-pure move (spec: helix-specs `design/tasks/000901_chudmax-k8s-phase-10/`).
+The Hermes chart for Headframe (the chudmax project): our own minimal chart for
+the upstream `nousresearch/hermes-agent` image. One Deployment (`Recreate`), a
+persistent `HERMES_HOME` volume (`/opt/data`) that outlives the release, an
+optional declarative config overlay (upstream's managed scope), and the one
+exposed interface: the keyed OpenAI-compatible API server on :8642.
+Published from this repo (`urmanac/hermes-agent`): on a `v<semver>` tag, CI
+packages and pushes the chart to `ghcr.io/urmanac/hermes-agent` and
+cosign-signs it keylessly under the workflow identity. Changes are listed in
+[CHANGELOG.md](CHANGELOG.md).
 The community Hermes chart is **not** used: it targets 0.8.0 and ships no
 LICENSE.
 
-## Phase-16 direction (recorded at phase 10, 2026-11-27)
+## Direction (recorded 2026-11-27)
 
-This repo publishes our minimal Phase-9 MVP wrapper chart for Phase 10.
-**Phase 16 ("Hermes beside it")** evaluates adopting the actively maintained
-MIT community chart [`jyje/hermes-agent-helm`](https://github.com/jyje/hermes-agent-helm)
+This repo publishes a minimal wrapper chart. A later step evaluates adopting
+the actively maintained MIT community chart
+[`jyje/hermes-agent-helm`](https://github.com/jyje/hermes-agent-helm)
 (`oci://ghcr.io/jyje/hermes-agent-helm/hermes-agent`) — mirrored via the flux
 mirror into `oci://ghcr.io/urmanac/charts/hermes-agent` — instead of
-maintaining a custom Hermes chart fork long-term. The evaluation must verify
-the community chart's PVC posture (`helm.sh/resource-policy: keep` — our
-delete-on-uninstall PVC behavior differs) and its :8642 bearer-key shape
-against this chart's contract (README "Which interface do we expose?").
+maintaining a custom Hermes chart long-term. The evaluation must verify the
+community chart's PVC posture (this chart keeps the PVC on uninstall since
+0.2.0), a declarative config path equivalent to `config` below, and its :8642
+bearer-key shape against this chart's contract (README "Which interface do we
+expose?").
 
-## The three questions this phase answers (receipts: 2026-11-26, upstream v0.23.4)
+## The three questions this chart answers (receipts: 2026-11-26, upstream v0.23.4; the default is v0.23.5 since chart 0.2.0)
 
 **1. Does upstream publish a semver-tagged multi-arch image? Yes.** Docker Hub
 `nousresearch/hermes-agent` publishes immutable version tags as multi-arch
@@ -59,28 +61,102 @@ re-seeds from the image), `installs/` (PM dependency generations re-resolved at
 boot against the new image's lock), `logs/` (runtime). The mechanism is
 upstream's own: `hermes backup -o <zip>` captures the whole home (profiles,
 memory, persona, skills, conversations, scheduled jobs, settings, keys and
-logins); `hermes import <zip>` restores it.
+logins); `hermes import <zip>` restores it. The declarative `config` overlay is
+**not** in the home and not in a backup: it lives in the chart's values, and
+the chart re-applies it to every pod, including one on a fresh volume.
 
 ## Values
 
 | Value | Default | Notes |
 |---|---|---|
-| `image.repository` / `tag` / `digest` | `nousresearch/hermes-agent` / `v0.23.4` / `""` | digest wins when set |
+| `image.repository` / `tag` / `digest` | `nousresearch/hermes-agent` / `v0.23.5` / `""` | digest wins when set |
 | `args` | `["gateway", "run"]` | the compose deployment shape (s6-supervised); rendered as container `args` so the image's entrypoint dispatcher stays — k8s `command` would replace it |
 | `apiServer.enabled` | `true` | the one Service + the probes render only with it |
 | `apiServer.port` | `8642` | Service + containerPort + probes |
 | `apiServer.key` | `""` | literal key → chart-created Secret (rehearsals only) |
 | `apiServer.existingSecret` / `existingSecretKey` | `""` / `API_SERVER_KEY` | the placement path; wins over `key` |
-| `storage.size` / `storageClass` | `2Gi` / `""` | empty class = cluster default (kind: local-path) |
+| `storage.size` / `storageClass` | `2Gi` / `""` | empty class = cluster default (kind: local-path); the PVC is kept on uninstall (below) |
 | `resources` | req 500m/1Gi, lim 4Gi | upstream minimums: 1 GB mem, 1 core |
 | `terminationGracePeriodSeconds` | `60` | SIGTERM drain (runs persist as `interrupted`) |
-| `extraEnv` | `[]` | HERMES_UID/GID, provider keys, CORS, dashboard vars |
+| `extraEnv` | `[]` | HERMES_UID/GID, provider keys, CORS, dashboard vars, and the Secret-fed vars that `config` references |
+| `config` | `{}` | declarative Hermes config: the managed-scope overlay (a read-only ConfigMap at `/etc/hermes-managed`, `HERMES_MANAGED_DIR`); `${VAR}` refs for credentials; empty renders nothing |
 | `securityContext` | `{}` | merged over `seccompProfile: RuntimeDefault` |
 | `test.enabled` | `true` | the Helm test hook (`/health` + bearer `/v1/models`) |
 
 A render guard fails the template when `apiServer.enabled` but neither
 `apiServer.key` nor `apiServer.existingSecret` is set — the upstream API server
 refuses to run without a key, so a silent broken render is worse than a loud one.
+A second guard refuses literal credentials in `config` (below).
+
+## Declarative config (`config`, chart 0.2.0)
+
+Hermes has an admin-pinned config layer upstream, the **managed scope**: it
+reads `config.yaml` from `$HERMES_MANAGED_DIR` and deep-merges its leaves on
+top of `$HERMES_HOME/config.yaml` every time it loads config. The chart
+renders `.Values.config` into that file, in a ConfigMap mounted read-only at
+`/etc/hermes-managed` (not `/etc/hermes`, which holds image files a directory
+mount would shadow), and sets `HERMES_MANAGED_DIR`. The values mirror
+`config.yaml`'s own nested shape:
+
+```yaml
+config:
+  model:
+    provider: custom
+    default: inkling-2-mini-sq-10
+    base_url: http://<engine-service>:8080/v1
+    context_length: 262144
+    api_key: ${HERMES_MODEL_API_KEY}
+extraEnv:
+  - name: HERMES_MODEL_API_KEY
+    valueFrom:
+      secretKeyRef:
+        name: <engine-key-secret>
+        key: api_key
+```
+
+- **Per leaf.** A pinned leaf wins; unpinned siblings stay user-controlled.
+  Nothing is written to the PVC, so re-applying is idempotent and a
+  `hermes import` never fights it.
+- **Credentials are env references.** Hermes expands `${VAR}` against the
+  container's environment only (a `.env` in the home cannot shadow it); feed
+  the variable from a Secret through `extraEnv`. A render guard fails the
+  template when a key whose whole name (case-insensitive) is `api_key`/`apikey`,
+  `access_key`, `secret_key`, `private_key`, `token`, `secret`, `password` or
+  `credential(s)`, alone or with a `<prefix>_` (`openai_api_key`, `bot_token`),
+  holds anything but `${VAR}`, `none` or `""`. An `authorization` key (an HTTP
+  header such as an MCP server's `headers.Authorization`) may also hold
+  `Bearer ${VAR}`. The error names the key path, never the value. `max_tokens`
+  and `tokenizer` are not credential keys. The guard checks these key names; it
+  does not detect a secret under any other key name.
+- **Changes roll the pod.** A `checksum/config` pod annotation restarts the
+  gateway when the declared config changes; a running gateway is not assumed
+  to hot-reload the file.
+- **The trade-off.** A pinned key cannot be changed from chat or exec:
+  `hermes config set` refuses it ("managed by your administrator"), and so
+  does a `/model` switch to another model. That is deliberate — the values are
+  the source of truth. To change a pinned key, change the values.
+- **Empty is inert.** The default `config: {}` renders no ConfigMap, no
+  `HERMES_MANAGED_DIR` and no mount, so an existing install upgrades without
+  any key becoming pinned.
+- **Flux `postBuild.substitute`.** If a Flux Kustomization that applies the
+  HelmRelease substitutes variables, it replaces `${HERMES_MODEL_API_KEY}`
+  before Helm sees it. Escape it as `$${HERMES_MODEL_API_KEY}` there.
+
+## The PVC is kept (`helm.sh/resource-policy: keep`, chart 0.2.0)
+
+The `HERMES_HOME` PVC carries `helm.sh/resource-policy: keep`. `helm uninstall`
+(and any other path that deletes the release, such as a GitOps controller
+removing it) leaves the PVC and the agent's data in place, and a reinstall with
+the same fullname binds the same claim. To drop the data on purpose, delete
+the PVC by hand after the uninstall:
+
+```sh
+kubectl -n <ns> delete pvc <fullname>
+```
+
+Helm reads the policy from the deployed release's manifest, so a release must
+be upgraded to 0.2.0 before an uninstall honours it; a 0.1.0 release still
+deletes its PVC on uninstall.
 
 ## Deliberate deviations (read before "fixing" the securityContext)
 
@@ -94,23 +170,34 @@ refuses to run without a key, so a silent broken render is worse than a loud one
   `automountServiceAccountToken: false`.
 - **No NetworkPolicy rendered by this chart.** Egress (DNS, the model
   providers on the internet) is CNI-dependent guessing — the mcp chart's
-  policies cover its own pod; placement phases (12/15) own the rest.
-- **No mounted `config.yaml`.** Hermes runs config migrations against that
-  file and writes timestamped backups next to it — a ConfigMap mount would
-  collide. Configure via env (`extraEnv`), via `hermes config set` exec, or
-  by writing `$HERMES_HOME/config.yaml` once through exec.
+  policies cover its own pod; the deployment repo owns the rest.
+- **The chart never mounts `$HERMES_HOME/config.yaml`.** Hermes runs config
+  migrations against that file and writes timestamped backups next to it — a
+  ConfigMap mount would collide. Declarative keys use the managed overlay
+  instead (`config`, above); keys the values leave unpinned stay settable
+  through `hermes config set` exec.
 - **`Recreate`, not `RollingUpdate`** — upstream forbids two gateways on one
   data directory (single-writer SQLite sessions/memory), and the PVC is RWO.
 
 ## Recipes
 
-**Configure the model provider** (rehearsal against a mock engine shown):
+**Configure the model provider** — declaratively, through values (the kind
+rehearsal against a mock engine shown):
 
 ```sh
-kubectl exec <pod> -- hermes config set model.provider custom
-kubectl exec <pod> -- hermes config set model.model mock
-kubectl exec <pod> -- hermes config set model.base_url http://chudmax-engine:8080/v1
-kubectl exec <pod> -- hermes config set model.api_key none
+helm upgrade --install hermes oci://ghcr.io/urmanac/hermes-agent --version 0.2.0 \
+  --set apiServer.existingSecret=<api-key-secret> \
+  --set config.model.provider=custom \
+  --set config.model.default=mock \
+  --set config.model.base_url=http://chudmax-engine:8080/v1 \
+  --set config.model.api_key=none
+```
+
+Keys the values do not pin can still be set imperatively, and they persist in
+`$HERMES_HOME/config.yaml`:
+
+```sh
+kubectl exec <pod> -- hermes config set agent.max_turns 77
 ```
 
 **Backup / restore** (the whole agent):
@@ -152,21 +239,22 @@ stage2 remap runs before services start).
 **64K context floor:** hermes enforces it twice — on the main model
 (`_enforce_minimum_context`) and on the auxiliary compression model
 (`check_compression_model_feasibility`). Against a small local server, set
-`hermes config set model.ollama_num_ctx 65536` and
-`hermes config set auxiliary.compression.context_length 65536` — the
+`config.model.ollama_num_ctx: 65536` and
+`config.auxiliary.compression.context_length: 65536` in values (or the same
+keys through `hermes config set` when they are not pinned) — the
 upstream-sanctioned overrides; the main-model one applies only when the
 base_url host is local (loopback, unqualified host, RFC-1918). The kind
-rehearsal needs both, and the mock side needs the matching change: Strata's
-MockEngine hardcodes `max_context=32768` at the phase-6 pin (no CLI flag, no
+rehearsal needs both, and the mock side needs the matching change: the mock
+engine in the pinned web image hardcodes `max_context=32768` (no CLI flag, no
 env), while hermes' system prompt alone is ~41K tokens — so the rehearsal
 starts the mock through a python shim that raises the default to 131,072 and
-asserts the window via `/health` (`max_context`). Bumping the Strata pin
-beyond phase 6 is phase-6 surface, not this chart's.
+asserts the window via `/health` (`max_context`). Changing the mock itself is
+the web image's concern, not this chart's.
 
 ## Why not the community chart?
 
-It targets hermes-agent 0.8.0 (today's stable: 0.23.4) and ships no LICENSE —
-neither is acceptable for a chart that must consume current upstream images and
-be published (phase 10). Our chart is minimal on purpose: the image is upstream's
+It targets hermes-agent 0.8.0 (stable at the time of writing: 0.23.4) and ships
+no LICENSE — neither is acceptable for a chart that must consume current
+upstream images and be published. Our chart is minimal on purpose: the image is upstream's
 contract, the interface is one Service, the persistence story is upstream's own
 `hermes backup`/`hermes import`.
