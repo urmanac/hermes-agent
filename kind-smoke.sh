@@ -6,13 +6,19 @@
 #      three releases in ONE namespace: this repo's chart (local) plus the
 #      engine + mcp charts from urmanac/chudmax-mcp CLONED AT THE PIN
 #      (MCP_PIN — the phase-10 seed base; the established clone-at-pin
-#      pattern, the same way this script used to fetch Strata);
-#   2. the HERMES_HOME PVC survives a pod delete (state read back);
-#   3. hermes backup -> a fresh PVC -> hermes import restores the whole agent
-#      (state AND the model-provider config) onto an empty volume;
-#   4. a chat completion through the hermes Service returns the mock engine's
+#      pattern);
+#   2. the model-provider config is DECLARED in values (`config`, upstream's
+#      managed scope): effective in the pod, refused by `hermes config set`
+#      (pinned), never written to the PVC, and a values change rolls the pod
+#      (checksum/config) with the new value live;
+#   3. the HERMES_HOME PVC survives a pod delete (state read back);
+#   4. the PVC survives `helm uninstall` (helm.sh/resource-policy: keep);
+#   5. hermes backup -> a fresh PVC -> hermes import restores the whole agent
+#      (state AND exec-set, unpinned config) onto an empty volume, while the
+#      declared config is back on the fresh volume with no import at all;
+#   6. a chat completion through the hermes Service returns the mock engine's
 #      scripted turn (hermes -> engine Service -> EndpointSlice -> bridge);
-#   5. the mcp chart's default ingress NetworkPolicy admits hermes (the
+#   7. the mcp chart's default ingress NetworkPolicy admits hermes (the
 #      same-namespace rule) — a 200 from the hermes pod to the mcp POD IP
 #      (the Service has no endpoints pre-artifact — the phase-6 lesson).
 #
@@ -25,8 +31,9 @@
 # script runs manually (or as a later CI job) — it needs docker + kind + the
 # public packages.
 #
-# Honest framing (printed below): the "engine" is the phase-6 mock (Strata
-# --engine mock, outside kind on the docker bridge) — NOT the real engine.
+# Honest framing (printed below): the "engine" is the phase-6 mock (the web
+# image's --engine mock, outside kind on the docker bridge) — NOT the real
+# engine.
 #
 # Debugging lessons inherited from phases 5/6 (do not remove):
 #   - every curl prints its http_code (-w) and surfaces errors (-sS);
@@ -42,12 +49,32 @@ CLUSTER="${CLUSTER:-chudmax-phase9}"
 RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"
 NS="chudmax"
 KEY="phase9-kind-rehearsal-key-not-a-secret"
-HERMES_IMAGE="nousresearch/hermes-agent:v0.23.4"
+HERMES_IMAGE="nousresearch/hermes-agent:v0.23.5"
 WEB_IMAGE="ghcr.io/urmanac/chudmax/web:0.1.0"        # published by urmanac/chudmax-web, public post-flip
 MCP_REPO="${MCP_REPO:-https://github.com/urmanac/chudmax-mcp}"
 MCP_PIN="${MCP_PIN:-58b26885d4575c50c0ea25810994e35fea65de2b}"  # the phase-10 seed base (PR #10 merge)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MARKER="phase9-restore-proof-marker"
+ENGINE_URL="http://chudmax-engine:8080/v1"
+# The declared model-provider config (chart >= 0.2.0: `config`, the managed
+# scope). `mock` is the mock engine's model name. The mock advertises model id
+# anthropic/claude-opus-4.6, whose registry window is 32,768 — below hermes'
+# 64,000 floor (_enforce_minimum_context, agent_init.py). model.ollama_num_ctx
+# is the upstream-sanctioned override for LOCAL servers, and the unqualified
+# host here (chudmax-engine, no dots) is local by definition — so
+# max(32,768, 65,536) clears the floor. Second 64K guard, same model id: the
+# auxiliary compression model defaults to the main model and inherits the
+# compressor's 32,768 window (check_compression_model_feasibility,
+# conversation_compression.py); the config override short-circuits detection.
+# api_key=none passes the chart's literal-credential guard.
+HERMES_CONFIG=(
+  --set config.model.provider=custom
+  --set config.model.default=mock
+  --set "config.model.base_url=${ENGINE_URL}"
+  --set config.model.ollama_num_ctx=65536
+  --set config.model.api_key=none
+  --set config.auxiliary.compression.context_length=65536
+)
 
 say() { echo "[phase9-smoke] $*"; }
 receipt() { say "RECEIPT: $*"; }
@@ -154,7 +181,7 @@ podman save --format docker-archive -o /tmp/web.tar "$WEB_IMAGE"
 docker load --input /tmp/web.tar >/dev/null
 rm -f /tmp/web.tar
 docker rm -f hermes-mock-engine >/dev/null 2>&1 || true
-# The mock's window: Strata's MockEngine hardcodes max_context=32768 at this pin
+# The mock's window: the web image's MockEngine hardcodes max_context=32768 at this pin
 # (serve/server.py constructs it with no CLI flag, no env knob) — but hermes'
 # own system prompt is ~41K tokens, so NOTHING fits that window and every turn
 # 400s (run #16). Shim the default up to 128K: a python -c wrapper patches
@@ -192,7 +219,7 @@ helm install engine "$MCP/k8s/umbrella/chudmax/subcharts/chudmax-engine" -n "$NS
   --set endpoint.host="$GW" --set endpoint.port=8080
 helm install mcp "$MCP/k8s/chart/chudmax-mcp" -n "$NS" --set fullnameOverride=chudmax-mcp
 helm install hermes "$HERE" -n "$NS" \
-  --set fullnameOverride=hermes --set apiServer.key="$KEY"
+  --set fullnameOverride=hermes --set apiServer.key="$KEY" "${HERMES_CONFIG[@]}"
 if kubectl -n "$NS" wait --for=condition=initialized pod -l app.kubernetes.io/name=hermes-agent --timeout=180s; then
   :
 else
@@ -232,31 +259,18 @@ done
   exit 1
 }
 receipt "s6 stage2 boot complete (SOUL.md seeded, config.yaml in place)"
-# Seed the provider config as soon as the container is initialized — BEFORE
-# waiting for readiness: a gateway that refuses to boot without a provider
-# gets its config at the next s6 restart instead of wedging the wait below.
-say "seeding model-provider config + the SOUL.md marker (real agent state)..."
-hexec deploy/hermes -- hermes config set model.provider custom
-hexec deploy/hermes -- hermes config set model.model mock
-hexec deploy/hermes -- hermes config set model.base_url http://chudmax-engine:8080/v1
-# The mock advertises model id anthropic/claude-opus-4.6, whose registry window is
-# 32,768 — below hermes' 64,000 floor (_enforce_minimum_context, agent_init.py).
-# model.ollama_num_ctx is the upstream-sanctioned override for LOCAL servers, and
-# the unqualified host here (chudmax-engine, no dots) is local by definition — so
-# max(32,768, 65,536) clears the floor. Rides in the backup: present after restore.
-hexec deploy/hermes -- hermes config set model.ollama_num_ctx 65536
-# Second 64K guard, same model id: the auxiliary compression model defaults to the
-# main model and (same model, same route) inherits the compressor's 32,768 window
-# (check_compression_model_feasibility, conversation_compression.py). The config
-# override short-circuits detection — get_model_context_length returns a positive
-# config_context_length before any catalog lookup. Also rides in the backup.
-hexec deploy/hermes -- hermes config set auxiliary.compression.context_length 65536
-hexec deploy/hermes -- hermes config set model.api_key none
+# The provider config is declared (HERMES_CONFIG, the managed scope), so the
+# gateway boots with it — no exec-time seeding. What remains is real agent
+# state that must ride the backup: the SOUL.md marker and one UNPINNED key set
+# through exec (agent.max_turns), which lands in $HERMES_HOME/config.yaml.
+say "seeding the SOUL.md marker + one exec-set, unpinned config key (real agent state)..."
 hexec deploy/hermes -- \
   sh -c "printf '%s\n' '${MARKER}' >> /opt/data/SOUL.md"
 grep -q "$MARKER" \
   <(hexec deploy/hermes -- cat /opt/data/SOUL.md)
-receipt "seeded: provider config (6 config keys) + the SOUL.md marker"
+hexec deploy/hermes -- hermes config set agent.max_turns 77
+hexec deploy/hermes -- hermes config get agent.max_turns | grep -w 77 >/dev/null
+receipt "seeded: the SOUL.md marker + agent.max_turns=77 (exec-set, unpinned)"
 kubectl -n "$NS" rollout status deploy/hermes --timeout=360s
 receipt "hermes pod ready (startup probe through s6 stage2 passed)"
 helm test hermes -n "$NS"
@@ -264,6 +278,32 @@ receipt "helm test hook: /health 200 + bearer /v1/models 200 through the Service
 # The engine pointer's own hook: /health through the Service -> the bridge mock.
 helm test engine -n "$NS"
 receipt "engine pointer hook: /health through the Service -> the bridge mock 200"
+
+# ---------- 3b. the declared config: effective, pinned, not on the PVC ----------
+# kubectl exec inherits the container env (HERMES_MANAGED_DIR), so `config get`
+# reads the effective, overlaid value. Negative checks use `if`, never a bare
+# `!` (set -e does not fire on a negated command). Positive greps read the
+# whole stream (no -q), so pipefail never sees an early-exit SIGPIPE.
+hexec deploy/hermes -- hermes config get model.base_url | grep -F "$ENGINE_URL" >/dev/null
+if out=$(hexec deploy/hermes -- hermes config set model.base_url http://elsewhere:8080/v1 2>&1); then
+  say "hermes config set changed a pinned key: ${out}"; exit 1
+fi
+say "pinned-key refusal: ${out}"
+if hexec deploy/hermes -- grep -q 'chudmax-engine:8080' /opt/data/config.yaml; then
+  say "the declared base_url was written to the PVC's config.yaml"; exit 1
+fi
+receipt "declared config live via the managed scope (effective, pinned, not on the PVC)"
+
+# ---------- 3c. a declarative change rolls the pod (checksum/config) ----------
+POD_BEFORE=$(hermes_pod)
+helm upgrade hermes "$HERE" -n "$NS" --reuse-values \
+  --set config.auxiliary.compression.context_length=65537
+kubectl -n "$NS" rollout status deploy/hermes --timeout=360s
+POD_AFTER=$(hermes_pod)
+say "pod: ${POD_BEFORE} -> ${POD_AFTER}"
+[ -n "$POD_AFTER" ] && [ "$POD_AFTER" != "$POD_BEFORE" ]
+hexec deploy/hermes -- hermes config get auxiliary.compression.context_length | grep -w 65537 >/dev/null
+receipt "values change rolled the pod (checksum/config) and the new value is live"
 
 # ---------- 4. backup the whole agent, copy the zip to the runner ----------
 POD=$(hermes_pod)
@@ -278,28 +318,37 @@ kubectl -n "$NS" delete pod "$POD"
 kubectl -n "$NS" rollout status deploy/hermes --timeout=360s
 POD2=$(hermes_pod); [ "$POD2" != "$POD" ] || say "note: same pod name returned (statefulset-like naming)"
 grep -q "$MARKER" <(hexec "$POD2" -- cat /opt/data/SOUL.md)
-BASE_URL_READBACK=$(hexec "$POD2" -- hermes config get model.base_url)
-say "config readback after pod delete: model.base_url=${BASE_URL_READBACK}"
-receipt "pod delete survived: marker + provider config on the same PVC (new pod ${POD2})"
+hexec "$POD2" -- hermes config get agent.max_turns | grep -w 77 >/dev/null
+receipt "pod delete survived: marker + exec-set config on the same PVC (new pod ${POD2})"
 
 # ---------- 6. restore onto an EMPTY volume ----------
 VOL_BEFORE=$(kubectl -n "$NS" get pvc hermes -o jsonpath='{.spec.volumeName}')
 kubectl -n "$NS" get pvc hermes
 helm uninstall hermes -n "$NS" --wait --timeout 180s
-# CI receipt (run #11): uninstall returns while the PVC is still Terminating —
-# an immediate get reads it as "survived". --for=delete is the canonical wait
-# (NotFound reads as already-deleted); the --wait on uninstall makes helm itself
-# hold until the deletion actually completes.
+# The chart's PVC carries helm.sh/resource-policy: keep (chart >= 0.2.0): the
+# uninstall must leave it, still bound to the same volume (--wait above held
+# until the release's other objects were gone).
+VOL_KEPT=$(kubectl -n "$NS" get pvc hermes -o jsonpath='{.spec.volumeName}') \
+  || { say "the PVC did not survive the uninstall (resource-policy: keep)"; kubectl -n "$NS" get pvc,pod; exit 1; }
+[ "$VOL_KEPT" = "$VOL_BEFORE" ]
+receipt "uninstall kept the PVC (resource-policy: keep) on the same volume (${VOL_KEPT})"
+# Dropping the data is a deliberate, manual delete. CI receipt (run #11): a
+# delete returns while the PVC is still Terminating — --for=delete is the
+# canonical wait (NotFound reads as already-deleted).
+kubectl -n "$NS" delete pvc hermes --wait=false
 kubectl -n "$NS" wait --for=delete pvc/hermes --timeout=180s \
-  || { say "PVC survived uninstall — not the empty-volume case"; kubectl -n "$NS" get pvc,pod; exit 1; }
-receipt "uninstall deleted the release AND its PVC"
+  || { say "the PVC did not delete — not the empty-volume case"; kubectl -n "$NS" get pvc,pod; exit 1; }
+receipt "the manual PVC delete dropped the data (the empty-volume case)"
 helm install hermes "$HERE" -n "$NS" \
-  --set fullnameOverride=hermes --set apiServer.key="$KEY"
+  --set fullnameOverride=hermes --set apiServer.key="$KEY" "${HERMES_CONFIG[@]}"
 kubectl -n "$NS" rollout status deploy/hermes --timeout=360s
 VOL_AFTER=$(kubectl -n "$NS" get pvc hermes -o jsonpath='{.spec.volumeName}')
 say "volume: ${VOL_BEFORE} -> ${VOL_AFTER}"
 [ -n "$VOL_BEFORE" ] && [ -n "$VOL_AFTER" ] && [ "$VOL_BEFORE" != "$VOL_AFTER" ]
 receipt "fresh PVC, fresh volume (${VOL_AFTER}) — empty by construction"
+# The declared config needs no import: the chart re-applies it to the new pod.
+hexec deploy/hermes -- hermes config get model.base_url | grep -F "$ENGINE_URL" >/dev/null
+receipt "declared config survives a fresh PVC with no import (the chart re-applies it)"
 kubectl cp /tmp/agent.zip "${NS}/$(hermes_pod):/tmp/agent.zip"
 # Inside the s6 image the running gateway holds state.db open, and stage2 has
 # already seeded config.yaml/.env on the fresh volume: stop the s6 gateway so
@@ -311,10 +360,9 @@ hexec deploy/hermes -- hermes gateway start
 kubectl -n "$NS" rollout restart deploy/hermes
 kubectl -n "$NS" rollout status deploy/hermes --timeout=360s
 grep -q "$MARKER" <(hexec deploy/hermes -- cat /opt/data/SOUL.md)
-BASE_URL_RESTORED=$(hexec deploy/hermes -- hermes config get model.base_url)
-say "config readback after restore: model.base_url=${BASE_URL_RESTORED}"
-[ "$BASE_URL_RESTORED" = "$BASE_URL_READBACK" ]
-receipt "restore onto the empty volume: marker + provider config back (hermes import)"
+hexec deploy/hermes -- hermes config get agent.max_turns | grep -w 77 >/dev/null
+hexec deploy/hermes -- hermes config get model.base_url | grep -F "$ENGINE_URL" >/dev/null
+receipt "restore onto the empty volume: marker + exec-set config back (hermes import), declared config intact"
 
 # ---------- 7. chat through the Service -> the mock engine's scripted turn ----------
 say "chat completion through the hermes Service (port-forward)..."
@@ -354,4 +402,4 @@ say "hermes -> mcp pod POST /mcp (initialize) -> ${CODE}"
 receipt "mcp ingress NetworkPolicy admits hermes (same-namespace rule, 200)"
 
 echo
-echo "RECEIPT: all phase-9 checks passed (install+hook, pod-delete, restore-onto-empty-volume, mock-engine chat, mcp admission)"
+echo "RECEIPT: all phase-9 checks passed (install+hook, declared config, pod-delete, PVC kept on uninstall, restore-onto-empty-volume, mock-engine chat, mcp admission)"
