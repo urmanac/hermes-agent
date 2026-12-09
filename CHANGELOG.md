@@ -13,6 +13,12 @@ Chart `0.2.0`.
 
 ### Added
 
+- License: the chart is Apache-2.0 (`LICENSE`, `NOTICE`, and the
+  `org.opencontainers.image.licenses` and `artifacthub.io/license` annotations);
+  the package ships both files. The upstream Hermes Agent image it deploys stays
+  MIT, Copyright (c) 2025 Nous Research, as `NOTICE` says.
+- `.helmignore`: the package leaves out the repository's `.git`, `.github/` and
+  `kind-smoke.sh`.
 - `config`: declarative Hermes configuration through upstream's managed scope.
   The map renders as `config.yaml` into a ConfigMap mounted read-only at
   `/etc/hermes-managed`, selected with `HERMES_MANAGED_DIR`. Hermes overlays it
