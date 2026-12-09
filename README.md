@@ -366,6 +366,9 @@ deletes its PVC on uninstall.
   through `hermes config set` exec.
 - **`Recreate`, not `RollingUpdate`** — upstream forbids two gateways on one
   data directory (single-writer SQLite sessions/memory), and the PVC is RWO.
+- **No Flagger Canary, for now** — a Canary runs a second Deployment from the
+  same pod spec, so two gateways would share one claim and one Telegram token.
+  Canary support is later work.
 
 ## Recipes
 

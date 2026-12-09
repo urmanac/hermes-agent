@@ -15,6 +15,10 @@ spec:
   # Upstream's own rule: never run two gateway processes against one data
   # directory (session files and memory stores are single-writer, state.db is
   # SQLite). Recreate — never RollingUpdate with this chart's RWO PVC.
+  # Not compatible with a Flagger Canary, for now: Flagger runs a second
+  # Deployment from this pod spec, which would put two gateways on one claim
+  # (and one Telegram token). A canary needs header- or cookie-pinned routing
+  # and a data directory per instance; that is later work.
   strategy:
     type: Recreate
   selector:
