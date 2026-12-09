@@ -11,6 +11,11 @@ type: application
 version: 0.2.0
 appVersion: "1.0.0"
 
-# GHCR links the published chart package to this repo via this annotation.
+# GHCR links the published chart package to this repo via the source annotation.
+# The license annotations cover the chart itself (LICENSE, NOTICE). The upstream
+# image the chart deploys is not part of the package: Hermes Agent itself is MIT,
+# and the image bundles other third-party software under their own licenses.
 annotations:
   org.opencontainers.image.source: https://github.com/urmanac/hermes-agent
+  org.opencontainers.image.licenses: Apache-2.0
+  artifacthub.io/license: Apache-2.0

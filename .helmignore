@@ -1,0 +1,6 @@
+# Kept out of the packaged chart: repository and CI files, and the kind
+# rehearsal, which runs from a checkout. LICENSE, NOTICE, README.md and
+# CHANGELOG.md ship with the chart.
+.git
+.github/
+kind-smoke.sh
