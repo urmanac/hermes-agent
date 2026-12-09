@@ -38,6 +38,9 @@
 # release runs; the receipt prints the digest the node resolved for it, so it
 # names exactly what was tested. FROM_IMAGE (repo:tag, optional) adds the upgrade leg:
 #   FROM_IMAGE=nousresearch/hermes-agent:v0.23.5 ./kind-smoke.sh
+# From v0.23.6, say what it starts at:
+#   FROM_IMAGE=nousresearch/hermes-agent:v0.23.6 SEED_CONFIG_VERSION=56 \
+#     EXPECT_FROM_STATE_VERSION=34 ./kind-smoke.sh
 #
 # Other images: the two mcp pod images build from the PINNED CLONE's Dockerfiles
 # (the same bytes the phase-10 tag publishes); the mock-engine web image is
@@ -332,6 +335,9 @@ receipt "s6 stage2 boot complete (SOUL.md seeded, config.yaml in place)"
 EXPECT_CONFIG_VERSION="${EXPECT_CONFIG_VERSION:-57}"  # v1.0.0: hermes_cli/config_defaults.py L2663
 EXPECT_STATE_VERSION="${EXPECT_STATE_VERSION:-35}"    # v1.0.0: persistence/sqlite/_schema_ddl.py L124
 EXPECT_FROM_STATE_VERSION="${EXPECT_FROM_STATE_VERSION:-33}"  # v0.23.5: _schema_ddl.py L74
+# The config schema the seed stamps: FROM_IMAGE's own (54 for v0.23.5, 56 for v0.23.6).
+SEED_CONFIG_VERSION="${SEED_CONFIG_VERSION:-54}"
+case "$SEED_CONFIG_VERSION" in *[!0-9]*|"") say "SEED_CONFIG_VERSION must be a number"; exit 1;; esac
 HPY=/opt/hermes/.venv/bin/python
 # As the hermes user (the image's own drop, /command is not on exec's PATH),
 # so nothing the leg writes under /opt/data is root-owned.
@@ -347,7 +353,7 @@ try:
     print("absent" if r is None else r[0])
 except sqlite3.Error:
     print("unreadable")'
-# The seed: stamp 54 (v0.23.5's schema) and the keys the cluster's PVC config
+# The seed: stamp SEED_CONFIG_VERSION (FROM_IMAGE's schema) and the keys the cluster's PVC config
 # carries — model.api_key, model.context_length, a model.base_url the managed
 # overlay must keep shadowing, and an MCP server whose header is a ${ENV} ref.
 # The migration's save drops every leaf the managed scope pins
@@ -359,7 +365,7 @@ SEED_PY='from ruamel.yaml import YAML
 p="/opt/data/config.yaml"
 y=YAML()
 with open(p) as f: c=y.load(f) or {}
-c["_config_version"]=54
+c["_config_version"]='"${SEED_CONFIG_VERSION}"'
 if not isinstance(c.get("model"), dict): c["model"]={}
 c["model"]["api_key"]="kind-rehearsal-not-a-secret"
 c["model"]["context_length"]=131072
@@ -428,8 +434,8 @@ if [ -n "$FROM_IMAGE" ]; then
     || { say "state.db is ${STATE_BEFORE} on ${FROM_IMAGE}, not ${EXPECT_FROM_STATE_VERSION}; cannot test the ${EXPECT_FROM_STATE_VERSION} -> ${EXPECT_STATE_VERSION} step"; exit 1; }
   hpy "$SEED_PY"
   KEYS=$(hpy "$KEYS_PY")
-  grep -qx 'config_version 54' <<<"$KEYS" || { say "the seed did not take"; echo "$KEYS"; exit 1; }
-  receipt "seeded a schema-54 config.yaml on ${FROM_IMAGE} (rehearsal values)"
+  grep -qx "config_version ${SEED_CONFIG_VERSION}" <<<"$KEYS" || { say "the seed did not take"; echo "$KEYS"; exit 1; }
+  receipt "seeded a schema-${SEED_CONFIG_VERSION} config.yaml on ${FROM_IMAGE} (rehearsal values)"
   POD_FROM=$(hermes_pod)
   helm upgrade hermes "$HERE" -n "$NS" --reuse-values "${HERMES_IMAGE_ARGS[@]}"
   kubectl -n "$NS" rollout status deploy/hermes --timeout=360s
@@ -438,8 +444,8 @@ if [ -n "$FROM_IMAGE" ]; then
   [ -n "$POD_UP" ] && [ "$POD_UP" != "$POD_FROM" ]
   kubectl -n "$NS" logs "$POD_UP" > /tmp/hermes-upgrade.log
   grep -F '[config-migrate]' /tmp/hermes-upgrade.log || true
-  grep -qF "[config-migrate] Migrating config schema 54 -> ${EXPECT_CONFIG_VERSION}" /tmp/hermes-upgrade.log \
-    || { say "no migration log line for 54 -> ${EXPECT_CONFIG_VERSION}"; tail -80 /tmp/hermes-upgrade.log; exit 1; }
+  grep -qF "[config-migrate] Migrating config schema ${SEED_CONFIG_VERSION} -> ${EXPECT_CONFIG_VERSION}" /tmp/hermes-upgrade.log \
+    || { say "no migration log line for ${SEED_CONFIG_VERSION} -> ${EXPECT_CONFIG_VERSION}"; tail -80 /tmp/hermes-upgrade.log; exit 1; }
   KEYS=$(hpy "$KEYS_PY")
   echo "$KEYS"
   grep -qx "config_version ${EXPECT_CONFIG_VERSION}" <<<"$KEYS" \
@@ -464,7 +470,7 @@ if [ -n "$FROM_IMAGE" ]; then
   done
   [ "$STATE_AFTER" = "$EXPECT_STATE_VERSION" ] \
     || { say "state.db schema_version is ${STATE_AFTER}, not ${EXPECT_STATE_VERSION}"; exit 1; }
-  receipt "in-place upgrade: config 54 -> ${EXPECT_CONFIG_VERSION} (unpinned keys kept, pinned keys left the PVC, backup written, logged), state.db ${STATE_BEFORE} -> ${STATE_AFTER}, managed base_url still wins"
+  receipt "in-place upgrade: config ${SEED_CONFIG_VERSION} -> ${EXPECT_CONFIG_VERSION} (unpinned keys kept, pinned keys left the PVC, backup written, logged), state.db ${STATE_BEFORE} -> ${STATE_AFTER}, managed base_url still wins"
   hpy "$UNSEED_PY"
   KEYS=$(hpy "$KEYS_PY")
   if grep -qE '^mcp_servers.smoke-mcp present$|^model.context_length present$' <<<"$KEYS"; then

@@ -7,6 +7,8 @@ the chart to `oci://ghcr.io/urmanac/hermes-agent:<version>`.
 
 ## [Unreleased]
 
+## [v0.2.0] - 2026-12-09
+
 Chart `0.2.0`.
 
 ### Added
@@ -95,23 +97,21 @@ Chart `0.2.0`.
 - `kind-smoke.sh` installs with declared config instead of exec-time
   `hermes config set` calls and is written to check that the overlay is
   effective, pinned, not written to the PVC, rolled by a values change, and
-  that the PVC survives an uninstall. **Kind runs so far (2026-12-09, kind on
-  arm64):** a fresh install on `v1.0.0`
-  (`sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8`)
-  and an in-place upgrade from `v0.23.5`
-  (`sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854`)
-  both passed, with the Webapp legs. **Still owed before the tag:** the
-  upgrade leg again on the final templates (only the fresh install has run
-  since the last template edits), and a first run on amd64.
-  `kind-smoke.sh` now takes `HERMES_IMAGE` (default `v1.0.0`) and prints the
+  that the PVC survives an uninstall. **Kind runs (2026-12-09, kind on arm64):**
+  a fresh install on `v1.0.0`
+  (`sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8`),
+  an in-place upgrade from `v0.23.5`
+  (`sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854`,
+  config 54 -> 57, state.db 33 -> 35) and, on the final templates, an
+  in-place upgrade from `v0.23.6` (config 56 -> 57, state.db 34 -> 35) all
+  passed, each with the Webapp legs. No run has been on amd64.
+  `kind-smoke.sh` takes `HERMES_IMAGE` (default `v1.0.0`) and prints the
   digest the node resolved; with `FROM_IMAGE` set it first installs that
-  image, seeds a schema-54 config, upgrades in place and checks the
-  migration. It also checks that `/v1/models` and `/health/detailed` refuse a
-  request without the bearer key, and that every file under `/opt/data` is
-  owned by `hermes`. Run `kind-smoke.sh` against this tree (once plain, once
-  with `FROM_IMAGE=nousresearch/hermes-agent:v0.23.5`) before the `v0.2.0` tag, then retitle
-  this section `[v0.2.0] - <date>` and add its compare link (`publish` asserts
-  the tag equals `Chart.yaml`'s version).
+  image, seeds a config at `SEED_CONFIG_VERSION` (default 54, v0.23.5's
+  schema; 56 for v0.23.6, with `EXPECT_FROM_STATE_VERSION=34`), upgrades in
+  place and checks the migration. It also checks that `/v1/models` and
+  `/health/detailed` refuse a request without the bearer key, and that every
+  file under `/opt/data` is owned by `hermes`.
 - The `validate` job also checks the pins: `image.tag` is `v<appVersion>`
   and shaped `vX.Y.Z`, `kind-smoke.sh` defaults to the same image, the
   rendered `app.kubernetes.io/version` label equals `appVersion`, and this file
@@ -129,5 +129,6 @@ Chart `0.2.0`.
   push to `oci://ghcr.io/urmanac/hermes-agent` with a keyless cosign
   signature and verification.
 
-[Unreleased]: https://github.com/urmanac/hermes-agent/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/urmanac/hermes-agent/compare/v0.2.0...HEAD
+[v0.2.0]: https://github.com/urmanac/hermes-agent/compare/v0.1.0...v0.2.0
 [v0.1.0]: https://github.com/urmanac/hermes-agent/tree/v0.1.0
