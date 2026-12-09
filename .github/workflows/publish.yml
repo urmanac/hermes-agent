@@ -11,7 +11,9 @@
 #              the empty default renders none of it; a declared config
 #              renders the ConfigMap, HERMES_MANAGED_DIR and checksum/config;
 #              the literal-credential guard fires on credential keys and only
-#              on them), the public-default hygiene grep (no Qwen model in the
+#              on them), the pins (image.tag = v<appVersion> shaped vX.Y.Z,
+#              the kind-smoke default, the rendered version label, a
+#              CHANGELOG entry), the public-default hygiene grep (no Qwen model in the
 #              public chart) and the LAN-address hygiene grep. The
 #              full kind rehearsal (kind-smoke.sh) runs manually — it needs
 #              docker + kind + the published public packages; wiring it into
@@ -145,6 +147,38 @@ jobs:
           helm template rel . --set apiServer.key=k --set config.model.tokenizer=x > /dev/null
           helm template rel . --set apiServer.key=k \
             --set-json 'config.mcp_servers.t.headers={"Authorization":"Bearer ${CHUDMAX_TICKETS_TOKEN}"}' > /dev/null
+      - name: "pins (image.tag = v<appVersion>, vX.Y.Z; kind-smoke default; rendered label; CHANGELOG entry)"
+        run: |
+          APP=$(awk '/^appVersion:/ {print $2}' Chart.yaml | tr -d '"')
+          VER=$(awk '/^version:/ {print $2}' Chart.yaml | tr -d '"')
+          # The first repository:/tag: under the top-level image: block.
+          img_key() { awk -v k="$1" '/^image:/ {i=1; next} i && /^[^ #]/ {exit} i && $1 == k":" {print $2; exit}' values.yaml | tr -d '"'; }
+          REPO=$(img_key repository)
+          TAG=$(img_key tag)
+          echo "Chart.yaml version=$VER appVersion=$APP; values.yaml image=$REPO:$TAG"
+          [ -n "$APP" ] && [ -n "$VER" ] && [ -n "$REPO" ] && [ -n "$TAG" ] \
+            || { echo "::error::could not read the pins"; exit 1; }
+          [ "$TAG" = "v$APP" ] \
+            || { echo "::error::values.yaml image.tag $TAG != v$APP (Chart.yaml appVersion)"; exit 1; }
+          echo "$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            || { echo "::error::image.tag $TAG is not vX.Y.Z (upstream publishes v-prefixed release tags)"; exit 1; }
+          grep -qF "HERMES_IMAGE=\"\${HERMES_IMAGE:-$REPO:$TAG}\"" kind-smoke.sh \
+            || { echo "::error::kind-smoke.sh does not default HERMES_IMAGE to $REPO:$TAG"; exit 1; }
+          LABELS=$(helm template rel . --set apiServer.key=k \
+            | grep -oE 'app\.kubernetes\.io/version: .*' | sort -u)
+          [ "$LABELS" = "app.kubernetes.io/version: \"$APP\"" ] \
+            || { echo "::error::rendered version labels are not all \"$APP\": $LABELS"; exit 1; }
+          # A released version has its own heading; before the tag, the
+          # [Unreleased] section names the chart version it will become.
+          if grep -qF "## [v$VER]" CHANGELOG.md; then
+            echo "CHANGELOG: released entry for v$VER"
+          elif [ "${GITHUB_REF_TYPE:-}" != "tag" ] \
+              && awk '/^## \[Unreleased\]/ {u=1; next} /^## / {u=0} u' CHANGELOG.md | grep -qF "Chart \`$VER\`"; then
+            echo "CHANGELOG: [Unreleased] entry for chart $VER"
+          else
+            echo "::error::CHANGELOG.md has no entry for chart $VER (a tag needs '## [v$VER] - <date>')"
+            exit 1
+          fi
       - name: public-default hygiene (the public chart never names a Qwen model)
         run: |
           ! grep -RIni 'qwen' Chart.yaml values.yaml templates README.md CHANGELOG.md

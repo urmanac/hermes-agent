@@ -35,11 +35,16 @@ Chart `0.2.0`.
 
 ### Changed
 
-- Upstream image `v0.23.4` → `v0.23.5` (`image.tag`), and `appVersion`
-  `0.23.4` → `0.23.5`.
+- Upstream image `v0.23.4` → `v1.0.0` (`image.tag`), and `appVersion`
+  `0.23.4` → `1.0.0`.
+- Upgrade note for `v1.0.0`: its first boot migrates the PVC one way —
+  `config.yaml` schema 54 → 57 and `state.db` schema 33 → 35. Stage2 keeps a
+  copy of the old `config.yaml` and `.env` under `/opt/data/backups/config/`,
+  but that is not a rollback path. Take a `hermes backup` before upgrading,
+  and roll back by restoring it, not by reverting the tag.
 - The default render (`config: {}`) differs from 0.1.0 in exactly three
-  places: the `app.kubernetes.io/version` label on every object (`"0.23.5"`),
-  the container image tag (`v0.23.5`), and the PVC's
+  places: the `app.kubernetes.io/version` label on every object (`"1.0.0"`),
+  the container image tag (`v1.0.0`), and the PVC's
   `helm.sh/resource-policy: keep` annotation. The chart sets no chart-version
   label, so nothing else moves.
 - Upgrade note: the PVC annotation applies on the next upgrade, and Helm reads
@@ -54,9 +59,19 @@ Chart `0.2.0`.
   effective, pinned, not written to the PVC, rolled by a values change, and
   that the PVC survives an uninstall. **The kind run is pending:** the managed
   scope has been exercised in local container tests, not yet on a cluster.
-  Run `kind-smoke.sh` against this tree before the `v0.2.0` tag, then retitle
+  `kind-smoke.sh` now takes `HERMES_IMAGE` (default `v1.0.0`) and prints the
+  digest the node resolved; with `FROM_IMAGE` set it first installs that
+  image, seeds a schema-54 config, upgrades in place and checks the
+  migration. It also checks that `/v1/models` and `/health/detailed` refuse a
+  request without the bearer key, and that every file under `/opt/data` is
+  owned by `hermes`. Run `kind-smoke.sh` against this tree (once plain, once
+  with `FROM_IMAGE=nousresearch/hermes-agent:v0.23.5`) before the `v0.2.0` tag, then retitle
   this section `[v0.2.0] - <date>` and add its compare link (`publish` asserts
   the tag equals `Chart.yaml`'s version).
+- The `validate` job also checks the pins: `image.tag` is `v<appVersion>`
+  and shaped `vX.Y.Z`, `kind-smoke.sh` defaults to the same image, the
+  rendered `app.kubernetes.io/version` label equals `appVersion`, and this file
+  has an entry for the chart version.
 
 ## [v0.1.0] - 2026-11-28
 
