@@ -95,8 +95,14 @@ Chart `0.2.0`.
 - `kind-smoke.sh` installs with declared config instead of exec-time
   `hermes config set` calls and is written to check that the overlay is
   effective, pinned, not written to the PVC, rolled by a values change, and
-  that the PVC survives an uninstall. **The kind run is pending:** the managed
-  scope has been exercised in local container tests, not yet on a cluster.
+  that the PVC survives an uninstall. **Kind runs so far (2026-12-09, kind on
+  arm64):** a fresh install on `v1.0.0`
+  (`sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8`)
+  and an in-place upgrade from `v0.23.5`
+  (`sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854`)
+  both passed, with the Webapp legs. **Still owed before the tag:** the
+  upgrade leg again on the final templates (only the fresh install has run
+  since the last template edits), and a first run on amd64.
   `kind-smoke.sh` now takes `HERMES_IMAGE` (default `v1.0.0`) and prints the
   digest the node resolved; with `FROM_IMAGE` set it first installs that
   image, seeds a schema-54 config, upgrades in place and checks the
