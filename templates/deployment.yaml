@@ -43,10 +43,11 @@ spec:
         - name: hermes
           image: {{ include "hermes-agent.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # The compose deployment shape: the s6-supervised gateway. Rendered as
-          # ARGS (entrypoint preserved) — k8s `command` would replace the image's
-          # entrypoint dispatcher (run #8's receipt). No args override = the
-          # interactive TUI — never what a Service-backed pod runs.
+          # The compose deployment shape: the gateway as the main program of
+          # the image's s6 /init. Rendered as ARGS (entrypoint preserved) — k8s
+          # `command` would replace the image's entrypoint dispatcher (run #8's
+          # receipt). No args override = the interactive TUI — never what a
+          # Service-backed pod runs.
           args:
             {{- toYaml .Values.args | nindent 12 }}
           env:

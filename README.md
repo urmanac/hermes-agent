@@ -25,14 +25,16 @@ community chart's PVC posture (this chart keeps the PVC on uninstall since
 bearer-key shape against this chart's contract (README "Which interface do we
 expose?").
 
-## The three questions this chart answers (receipts: 2026-11-26, upstream v0.23.4; the default is v0.23.5 since chart 0.2.0)
+## The three questions this chart answers (receipts: 2026-11-26, upstream v0.23.4; the default is v1.0.0 since chart 0.2.0)
 
 **1. Does upstream publish a semver-tagged multi-arch image? Yes.** Docker Hub
 `nousresearch/hermes-agent` publishes immutable version tags as multi-arch
-(amd64+arm64) manifest lists — `v0.23.4` (= the `stable` digest at writing,
-manifest-list `sha256:ef0650d5…`; `-desktop` variant `sha256:d7f13dd6…`) — plus
-`latest`, `main`, `canary.*`, per-arch and rc tags. The chart consumes the
-upstream image; nothing is built here. `image.digest` pins exactly when set
+(amd64+arm64) manifest lists — plus `latest`, `main`, `canary.*`, per-arch and
+rc tags. The current default is `v1.0.0` (manifest-list `sha256:0e964bd7…`,
+amd64+arm64). History: the 2026-11-26 receipt was `v0.23.4` (= the `stable`
+digest at writing, manifest-list `sha256:ef0650d5…`; `-desktop` variant
+`sha256:d7f13dd6…`). The chart
+consumes the upstream image; nothing is built here. `image.digest` pins exactly when set
 (upstream's own deployment recommendation); the default stays the readable tag.
 Upstream tag bumps are manual (chart tag + this README).
 
@@ -69,8 +71,8 @@ the chart re-applies it to every pod, including one on a fresh volume.
 
 | Value | Default | Notes |
 |---|---|---|
-| `image.repository` / `tag` / `digest` | `nousresearch/hermes-agent` / `v0.23.5` / `""` | digest wins when set |
-| `args` | `["gateway", "run"]` | the compose deployment shape (s6-supervised); rendered as container `args` so the image's entrypoint dispatcher stays — k8s `command` would replace it |
+| `image.repository` / `tag` / `digest` | `nousresearch/hermes-agent` / `v1.0.0` / `""` | digest wins when set |
+| `args` | `["gateway", "run"]` | the compose deployment shape (the main program of the image's s6 `/init`); rendered as container `args` so the image's entrypoint dispatcher stays — k8s `command` would replace it |
 | `apiServer.enabled` | `true` | the one Service + the probes render only with it |
 | `apiServer.port` | `8642` | Service + containerPort + probes |
 | `apiServer.key` | `""` | literal key → chart-created Secret (rehearsals only) |
@@ -117,13 +119,16 @@ extraEnv:
 - **Per leaf.** A pinned leaf wins; unpinned siblings stay user-controlled.
   Nothing is written to the PVC, so re-applying is idempotent and a
   `hermes import` never fights it.
-- **Credentials are env references.** Hermes expands `${VAR}` against the
-  container's environment only (a `.env` in the home cannot shadow it); feed
-  the variable from a Secret through `extraEnv`. A render guard fails the
-  template when a key whose whole name (case-insensitive) is `api_key`/`apikey`,
-  `access_key`, `secret_key`, `private_key`, `token`, `secret`, `password` or
-  `credential(s)`, alone or with a `<prefix>_` (`openai_api_key`, `bot_token`),
-  holds anything but `${VAR}`, `none` or `""`. An `authorization` key (an HTTP
+- **Credentials are env references.** Hermes expands `${VAR}` in this
+  declared config against the container's environment; feed the variable from
+  a Secret through `extraEnv`. A ref that is not expanded there (one in the
+  PVC's own `config.yaml`, or a declared ref whose variable the container does
+  not set) resolves later from `$HERMES_HOME/.env` first and the container's
+  environment second, so keep the same name out of `.env`. A render guard
+  fails the template when a key whose whole name (case-insensitive) is
+  `api_key`/`apikey`, `access_key`, `secret_key`, `private_key`, `token`,
+  `secret`, `password` or `credential(s)`, alone or with a `<prefix>_`
+  (`openai_api_key`, `bot_token`), holds anything but `${VAR}`, `none` or `""`. An `authorization` key (an HTTP
   header such as an MCP server's `headers.Authorization`) may also hold
   `Bearer ${VAR}`. The error names the key path, never the value. `max_tokens`
   and `tokenizer` are not credential keys. The guard checks these key names; it
@@ -213,6 +218,12 @@ kubectl exec <pod> -- hermes import /tmp/agent.zip --force
 kubectl exec <pod> -- hermes gateway start
 kubectl -n <ns> rollout restart deploy <name>
 ```
+
+**Upgrading the image** (for example `v0.23.5` → `v1.0.0`): the first boot of
+the new image migrates `config.yaml` (schema 54 → 57) and `state.db` (33 → 35)
+on the PVC, one way. Take a `hermes backup` first; roll back by restoring that
+backup, not by reverting the tag. `FROM_IMAGE=… ./kind-smoke.sh` rehearses the
+upgrade on kind.
 
 **Dashboard / webapp** (off by default — upstream fails closed without an auth
 provider; pick one):

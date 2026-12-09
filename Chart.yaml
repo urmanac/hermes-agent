@@ -9,7 +9,7 @@ description: >-
   scope (a read-only ConfigMap overlay). Published from urmanac/hermes-agent.
 type: application
 version: 0.2.0
-appVersion: "0.23.5"
+appVersion: "1.0.0"
 
 # GHCR links the published chart package to this repo via this annotation.
 annotations:

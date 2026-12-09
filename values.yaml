@@ -11,9 +11,11 @@ fullnameOverride: ""
 
 image:
   # Upstream's semver-tagged multi-arch image (amd64 + arm64 manifest list).
-  # v0.23.5 carries the managed scope that `config` (below) relies on.
+  # v1.0.0 carries the managed scope that `config` (below) relies on. Its
+  # first boot migrates the PVC's config.yaml and state.db forward, one way
+  # (CHANGELOG 0.2.0): back up before upgrading.
   repository: nousresearch/hermes-agent
-  tag: "v0.23.5"
+  tag: "v1.0.0"
   pullPolicy: IfNotPresent
   # Pin by digest for exact deployments (digest wins over tag when set) —
   # upstream's own recommendation for deployments.
@@ -27,8 +29,9 @@ automountServiceAccountToken: false
 # container's `args` (NOT `command`) — k8s `command` would REPLACE the image's
 # entrypoint dispatcher and exec a bare `gateway` (the CI receipt, run #8:
 # `exec: "gateway": executable file not found in $PATH`); `args` keeps the
-# dispatcher and routes to `hermes gateway run`, supervised by s6 inside the
-# image. The API server + /health surface rides this process (apiServer below).
+# dispatcher and routes to `hermes gateway run`, which runs as the main
+# program of the image's s6 /init (after the stage2 hook). The API server +
+# /health surface rides this process (apiServer below).
 args: ["gateway", "run"]
 
 # THE exposed interface: the OpenAI-compatible API server on :8642 — the one
