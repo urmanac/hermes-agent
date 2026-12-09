@@ -26,7 +26,13 @@
 #   9. every file under /opt/data is owned by hermes;
 #  10. with FROM_IMAGE set: an in-place upgrade from FROM_IMAGE to
 #      HERMES_IMAGE on the same PVC migrates a schema-54 config.yaml to 57
-#      (keys kept, a backup written, the migration logged) and state.db to 35.
+#      (keys kept, a backup written, the migration logged) and state.db to 35;
+#  11. the Webapp switch on the same release: off by default (no 9120
+#      listener, no webapp key), loopback (token-authenticated API through
+#      port-forward, refused without the token or with a foreign Host,
+#      unreachable from another pod), exposed with a basic-auth Secret
+#      (sign-in required through the Service, password login works), and off
+#      again; the API on 8642 answers the same in every mode.
 #
 # The hermes image: HERMES_IMAGE (repo:tag, default below) is what the
 # release runs; the receipt prints the digest the node resolved for it, so it
@@ -391,7 +397,9 @@ for f in b:
     bad |= bool(mode & 0o007) or owner != "hermes"
 raise SystemExit(1 if bad else 0)'
 # After the leg: take the seed back out, so the later steps (backup, restore,
-# chat) run the same agent with or without FROM_IMAGE.
+# chat) run the same agent with or without FROM_IMAGE. An emptied mapping is
+# deleted, not dumped: ruamel's round-trip writes an empty map that kept its
+# comments as "model:\n  # ...\n{}", which no YAML parser reads back.
 UNSEED_PY='from ruamel.yaml import YAML
 p="/opt/data/config.yaml"
 y=YAML()
@@ -399,6 +407,7 @@ with open(p) as f: c=y.load(f) or {}
 m=c.get("model")
 if isinstance(m, dict):
     for k in ("api_key", "context_length", "base_url"): m.pop(k, None)
+    if not m: del c["model"]
 s=c.get("mcp_servers")
 if isinstance(s, dict):
     s.pop("smoke-mcp", None)
@@ -626,10 +635,221 @@ say "hermes -> mcp pod POST /mcp (initialize) -> ${CODE}"
 [ "$CODE" = "200" ]
 receipt "mcp ingress NetworkPolicy admits hermes (same-namespace rule, 200)"
 
+# ---------- 8b. the Webapp switch: off, loopback, exposed, off again ----------
+# Same release, helm upgrade --reuse-values, one cluster. The gateway serves
+# the Webapp on its own listener when the managed config says
+# webapp.enabled (gateway/webapp_listener.py at v1.0.0). Upstream surfaces
+# these legs rely on (v1.0.0):
+#   - GET /api/sessions?limit=1: a token-gated API route
+#     (hermes_cli/web_routers/sessions.py L290; upstream's own authenticated
+#     self-test route, hermes_cli/web_server.py L615);
+#   - loopback: the X-Hermes-Session-Token header (web_server.py L234, L306-317),
+#     a missing token -> 401 {"detail":"Unauthorized"} (L471-490), a foreign
+#     Host -> 400 (L395-411); the token file is webapp/session-token under
+#     HERMES_HOME, 43 url-safe chars (gateway/webapp_listener.py L35-36, L283-308);
+#   - exposed (sign-in gate): /api/* with no session -> 401 with
+#     "error":"unauthenticated", an HTML route -> 302 to /login
+#     (hermes_cli/dashboard_auth/middleware.py L112-127); POST
+#     /auth/password-login {"provider":"basic",username,password} -> 200
+#     {"ok":true} plus session cookies, bad credentials -> 401
+#     (hermes_cli/dashboard_auth/routes.py L560-610; provider name "basic",
+#     plugins/dashboard_auth/basic/__init__.py L154); 10 attempts/min/IP.
+# Secrets: the session token and the rehearsal password are generated or read
+# into files under a mode-700 temp dir and sent from there; never printed.
+say "Webapp legs: off -> loopback -> exposed -> off, on the same release"
+WEBAPP_PORT=9120
+WEBAPP_HEX=23A0                          # 9120 in /proc/net/tcp's hex
+PROBE=webapp-probe                       # a second pod in the namespace
+WA_SECRET=hermes-webapp-smoke-auth       # the rehearsal sign-in Secret (generated values, removed in W4)
+WA_TMP=$(mktemp -d)
+chmod 700 "$WA_TMP"
+WPF=""
+trap 'kill $PF $WPF 2>/dev/null || true; rm -rf "$WA_TMP"; docker rm -f hermes-mock-engine >/dev/null 2>&1 || true' EXIT
+
+# LISTEN sockets on the Webapp port, from the pod's own /proc/net/tcp{,6} (no
+# ss/netstat needed in the image): local_address in hex, 0100007F:23A0 =
+# 127.0.0.1, 00000000:23A0 = 0.0.0.0. Prints nothing when there is none.
+webapp_listeners() {
+  hexec deploy/hermes -- sh -c 'cat /proc/net/tcp; cat /proc/net/tcp6 2>/dev/null || true' \
+    | awk -v p=":${WEBAPP_HEX}" '$4 == "0A" && substr($2, length($2) - 4) == p {print $2}' | sort -u
+}
+# Poll until the listeners match a mode: off (none), loopback (127.0.0.1 and
+# nothing but loopback), all (0.0.0.0). The listener starts after the
+# gateway, so a fresh pod can be Ready a few seconds before it binds.
+wait_webapp() {
+  local mode="$1" l="" _
+  for _ in $(seq 1 40); do
+    l=$(webapp_listeners)
+    case "$mode" in
+      off) [ -z "$l" ] && break ;;
+      loopback)
+        if grep -qx "0100007F:${WEBAPP_HEX}" <<<"$l" \
+            && ! grep -vqxE "0100007F:${WEBAPP_HEX}|0{24}01000000:${WEBAPP_HEX}" <<<"$l"; then
+          break
+        fi ;;
+      all) grep -qx "00000000:${WEBAPP_HEX}" <<<"$l" && break ;;
+    esac
+    l="TIMEOUT ${l}"
+    sleep 3
+  done
+  case "$l" in
+    TIMEOUT*)
+      say "Webapp listeners on ${WEBAPP_PORT}: '${l#TIMEOUT }' (want ${mode})"
+      kubectl -n "$NS" logs deploy/hermes --tail=200 | grep -i 'webapp' | tail -20 || true
+      return 1 ;;
+  esac
+  say "Webapp listeners on ${WEBAPP_PORT}: '$(tr '\n' ' ' <<<"$l")' (${mode})"
+}
+webapp_upgrade() {
+  local before after
+  before=$(hermes_pod)
+  helm upgrade hermes "$HERE" -n "$NS" --reuse-values "$@"
+  kubectl -n "$NS" rollout status deploy/hermes --timeout=360s
+  after=$(hermes_pod)
+  say "pod: ${before} -> ${after}"
+  [ -n "$after" ] && [ "$after" != "$before" ]
+}
+managed_cm() { kubectl -n "$NS" get configmap hermes-config -o jsonpath='{.data.config\.yaml}'; }
+svc_ports() { kubectl -n "$NS" get svc hermes -o jsonpath='{.spec.ports[*].name}'; }
+env_names() { kubectl -n "$NS" get deploy hermes -o jsonpath='{.spec.template.spec.containers[0].env[*].name}'; }
+pexec() { kubectl -n "$NS" exec "$PROBE" -- "$@"; }
+# The API server on 8642 is a separate listener: the same answers in every mode.
+api_unchanged() {
+  local got
+  got=$(pexec curl -sS -o /dev/null -m 10 -w '%{http_code}' "http://hermes:8642/health" || true)
+  [ "$got" = "200" ] || { say "8642 /health -> ${got} (want 200) with the Webapp ${1}"; return 1; }
+  got=$(pexec curl -sS -o /dev/null -m 10 -w '%{http_code}' "http://hermes:8642/v1/models" || true)
+  [ "$got" = "401" ] || { say "8642 /v1/models without a bearer -> ${got} (want 401) with the Webapp ${1}"; return 1; }
+  receipt "API 8642 unchanged with the Webapp ${1}: /health 200, /v1/models 401 without the bearer"
+}
+
+kubectl -n "$NS" delete pod "$PROBE" --ignore-not-found --wait=true
+kubectl -n "$NS" run "$PROBE" --image=curlimages/curl:8.12.1 --restart=Never \
+  --command -- sleep 3600
+kubectl -n "$NS" wait --for=condition=Ready "pod/${PROBE}" --timeout=180s
+
+# W1: the default renders nothing Webapp: no listener, no managed keys.
+wait_webapp off
+CM=$(managed_cm)
+if grep -qE '^(webapp|telemetry):' <<<"$CM"; then
+  say "the default release's managed config carries webapp/telemetry keys:"; echo "$CM"; exit 1
+fi
+if grep -qw webapp <<<"$(svc_ports)"; then say "the default Service has a webapp port"; exit 1; fi
+receipt "W1 Webapp off (default): no ${WEBAPP_PORT} listener in the pod, no webapp key in the managed config, no Service port"
+api_unchanged "off"
+
+# W2: enabled, loopback.
+webapp_upgrade --set webapp.enabled=true
+CM=$(managed_cm)
+if ! grep -qx '  host: 127.0.0.1' <<<"$CM" || ! grep -qx "  port: ${WEBAPP_PORT}" <<<"$CM"; then
+  say "the managed config does not pin the loopback Webapp:"; echo "$CM"; exit 1
+fi
+grep -A1 '^  shared_metrics:' <<<"$CM" | grep -qx '    enabled: false' \
+  || { say "the managed config does not pin telemetry.shared_metrics.enabled false"; echo "$CM"; exit 1; }
+if grep -q 'public_url' <<<"$CM"; then say "the chart set webapp.public_url"; exit 1; fi
+if grep -qw webapp <<<"$(svc_ports)"; then say "the loopback Webapp got a Service port"; exit 1; fi
+wait_webapp loopback
+kubectl -n "$NS" port-forward --address 127.0.0.1 deploy/hermes "1${WEBAPP_PORT}:${WEBAPP_PORT}" \
+  >/tmp/pf-webapp.log 2>&1 &
+WPF=$!
+for _ in $(seq 1 20); do grep -q "Forwarding from 127.0.0.1:1${WEBAPP_PORT}" /tmp/pf-webapp.log && break; sleep 1; done
+grep -q "Forwarding from 127.0.0.1:1${WEBAPP_PORT}" /tmp/pf-webapp.log \
+  || { say "port-forward did not bind 127.0.0.1:1${WEBAPP_PORT}"; cat /tmp/pf-webapp.log; exit 1; }
+# The session token: read via exec (root reads the hermes-owned 0600 file),
+# shape-checked by length, written as a curl header file; never echoed.
+WTOKEN=$(hexec deploy/hermes -- cat /opt/data/webapp/session-token | tr -d '[:space:]')
+[ "${#WTOKEN}" = "43" ] || { say "the session token is not upstream's 43-char shape (length ${#WTOKEN})"; exit 1; }
+printf 'X-Hermes-Session-Token: %s\n' "$WTOKEN" > "${WA_TMP}/token.hdr"
+unset WTOKEN
+WURL="http://127.0.0.1:1${WEBAPP_PORT}/api/sessions?limit=1"
+wcode() { curl -sS -o /dev/null -m 10 -w '%{http_code}' "$@" || true; }
+got=$(wcode -H @"${WA_TMP}/token.hdr" "$WURL")
+say "loopback: GET /api/sessions with the session token -> ${got} (want 200)"
+[ "$got" = "200" ]
+got=$(wcode "$WURL")
+say "loopback: GET /api/sessions without the token -> ${got} (want 401)"
+[ "$got" = "401" ]
+got=$(wcode -H @"${WA_TMP}/token.hdr" -H 'Host: webapp-smoke.example' "$WURL")
+say "loopback: GET /api/sessions with a foreign Host header -> ${got} (want 400)"
+[ "$got" = "400" ]
+kill "$WPF" 2>/dev/null || true
+WPF=""
+rm -f "${WA_TMP}/token.hdr"
+HERMES_POD_IP=$(kubectl -n "$NS" get pod "$(hermes_pod)" -o jsonpath='{.status.podIP}')
+rc=0
+pexec curl -sS -o /dev/null -m 5 "http://${HERMES_POD_IP}:${WEBAPP_PORT}/api/health" || rc=$?
+say "loopback: a second pod -> ${HERMES_POD_IP}:${WEBAPP_PORT} -> exit ${rc} (want non-zero)"
+[ "$rc" != "0" ]
+receipt "W2 Webapp loopback: 127.0.0.1:${WEBAPP_PORT} only; token-authenticated API 200 through port-forward, 401 without it, 400 for a foreign Host; unreachable from another pod"
+api_unchanged "on loopback"
+
+# W3: enabled, exposed, upstream's username/password sign-in from a Secret.
+# Rehearsal values, generated here, written to a 0600 env file (not argv).
+WA_USER=kind-smoke-admin
+WA_PASS=$(openssl rand -hex 16)
+{
+  printf 'HERMES_DASHBOARD_BASIC_AUTH_USERNAME=%s\n' "$WA_USER"
+  printf 'HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=%s\n' "$WA_PASS"
+  printf 'HERMES_DASHBOARD_BASIC_AUTH_SECRET=%s\n' "$(openssl rand -base64 32)"
+} > "${WA_TMP}/auth.env"
+kubectl -n "$NS" delete secret "$WA_SECRET" --ignore-not-found
+kubectl -n "$NS" create secret generic "$WA_SECRET" --from-env-file="${WA_TMP}/auth.env"
+rm -f "${WA_TMP}/auth.env"
+webapp_upgrade --set webapp.expose=true --set webapp.auth.existingSecret="$WA_SECRET"
+grep -qx '  host: 0.0.0.0' <<<"$(managed_cm)" || { say "the managed config does not pin host 0.0.0.0"; exit 1; }
+grep -qw webapp <<<"$(svc_ports)" || { say "the Service has no webapp port: $(svc_ports)"; exit 1; }
+WSVC_PORT=$(kubectl -n "$NS" get svc hermes -o jsonpath='{.spec.ports[?(@.name=="webapp")].port}')
+[ "$WSVC_PORT" = "$WEBAPP_PORT" ]
+grep -qw HERMES_DASHBOARD_BASIC_AUTH_USERNAME <<<"$(env_names)"
+wait_webapp all
+WBASE="http://hermes:${WEBAPP_PORT}"
+out=$(pexec curl -sS -m 10 -w '\n%{http_code}' "${WBASE}/api/sessions?limit=1" || true)
+say "exposed: GET /api/sessions with no session -> $(tail -n1 <<<"$out") (want 401, unauthenticated)"
+# Two plain commands, not an && list: set -e ignores a failure in any but the
+# last command of a list, so a 200 here (the gate open) would slip through.
+[ "$(tail -n1 <<<"$out")" = "401" ]
+grep -q '"unauthenticated"' <<<"$out"
+out=$(pexec curl -sS -o /dev/null -m 10 -w '%{http_code} %{redirect_url}' "${WBASE}/" || true)
+say "exposed: GET / with no session -> ${out} (want 302 to /login)"
+case "$out" in "302 "*/login*) ;; *) exit 1 ;; esac
+login_body() {
+  WA_U="$WA_USER" WA_P="$1" python3 -c 'import json,os
+print(json.dumps({"provider": "basic", "username": os.environ["WA_U"], "password": os.environ["WA_P"]}))'
+}
+login() {  # stdin: the JSON body; prints "<code> <body>"
+  kubectl -n "$NS" exec -i "$PROBE" -- curl -sS -m 10 -c /tmp/wa.jar \
+    -H 'Content-Type: application/json' --data-binary @- \
+    -w '\n%{http_code}' "${WBASE}/auth/password-login" || true
+}
+out=$(login_body "wrong-$(openssl rand -hex 4)" | login)
+say "exposed: POST /auth/password-login with a wrong password -> $(tail -n1 <<<"$out") (want 401)"
+[ "$(tail -n1 <<<"$out")" = "401" ]
+out=$(login_body "$WA_PASS" | login)
+say "exposed: POST /auth/password-login with the Secret's credentials -> $(tail -n1 <<<"$out") (want 200)"
+[ "$(tail -n1 <<<"$out")" = "200" ]
+grep -qE '"ok": ?true' <<<"$out"
+unset WA_PASS
+got=$(pexec curl -sS -o /dev/null -m 10 -b /tmp/wa.jar -w '%{http_code}' "${WBASE}/api/sessions?limit=1" || true)
+say "exposed: GET /api/sessions with the sign-in cookies -> ${got} (want 200)"
+[ "$got" = "200" ]
+receipt "W3 Webapp exposed: 0.0.0.0:${WEBAPP_PORT}, Service port webapp; through the Service sign-in is required (API 401, page 302 /login), a wrong password 401, the Secret's password signs in and the API answers 200"
+api_unchanged "exposed"
+
+# W4: back off; the release returns to the default Webapp values.
+webapp_upgrade --set webapp.enabled=false --set webapp.expose=false --set webapp.auth.existingSecret=
+wait_webapp off
+if grep -qE '^(webapp|telemetry):' <<<"$(managed_cm)"; then say "the managed config still carries webapp/telemetry"; exit 1; fi
+if grep -qw webapp <<<"$(svc_ports)"; then say "the Service still has a webapp port"; exit 1; fi
+if grep -q HERMES_DASHBOARD_BASIC_AUTH <<<"$(env_names)"; then say "the pod still has the sign-in env"; exit 1; fi
+api_unchanged "off again"
+kubectl -n "$NS" delete pod "$PROBE" --wait=false
+kubectl -n "$NS" delete secret "$WA_SECRET"
+receipt "W4 Webapp off again: listener gone, managed config, Service and env back to the default; probe pod and rehearsal Secret removed"
+
 # ---------- 9. ownership: nothing under /opt/data escaped the hermes user ----------
-assert_hermes_owned "after backup, restore and the chat"
+assert_hermes_owned "after backup, restore, the chat and the Webapp legs"
 
 echo
 UPGRADE_NOTE=""
 [ -z "$FROM_IMAGE" ] || UPGRADE_NOTE=", in-place upgrade from ${FROM_IMAGE}"
-echo "RECEIPT: all phase-9 checks passed on ${HERMES_IMAGE} (install+hook, declared config, pod-delete, PVC kept on uninstall, restore-onto-empty-volume, mock-engine chat, API auth, mcp admission, ownership${UPGRADE_NOTE})"
+echo "RECEIPT: all phase-9 checks passed on ${HERMES_IMAGE} (install+hook, declared config, pod-delete, PVC kept on uninstall, restore-onto-empty-volume, mock-engine chat, API auth, mcp admission, Webapp off/loopback/exposed/off, ownership${UPGRADE_NOTE})"
