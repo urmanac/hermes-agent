@@ -1,4 +1,8 @@
-{{- if .Values.apiServer.enabled }}
+{{/* With apiServer off, the Service still renders when the Webapp is exposed
+(webapp port only); otherwise API-server-off renders none, as documented. */}}
+{{- $wa := include "hermes-agent.webapp" . | fromJson }}
+{{- $webappSvc := and $wa.enabled $wa.expose }}
+{{- if or .Values.apiServer.enabled $webappSvc }}
 # The API server's front door: the ONE Service this chart renders. Nothing
 # points at a pod that serves nothing (the API-server-off mode renders no
 # Service, no probes — documented).
@@ -13,7 +17,16 @@ spec:
   selector:
     {{- include "hermes-agent.selectorLabels" . | nindent 4 }}
   ports:
+    {{- if .Values.apiServer.enabled }}
     - name: http
       port: {{ .Values.apiServer.port }}
       targetPort: http
+    {{- end }}
+    {{- if $webappSvc }}
+    # The exposed Webapp rides this Service: no second Service, whose name
+    # would inject <NAME>_SERVICE_* env vars into the pod.
+    - name: webapp
+      port: {{ int $wa.port }}
+      targetPort: webapp
+    {{- end }}
 {{- end }}

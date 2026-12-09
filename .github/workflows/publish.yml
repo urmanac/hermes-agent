@@ -1,4 +1,4 @@
-# The phase-10 publishing pipeline for urmanac/hermes-agent (T-0037 phase 10).
+# The publishing pipeline for urmanac/hermes-agent.
 #
 #   validate — CHART-ONLY (deliberately: it must pass before the GHCR
 #              Private→Public flips exist — no kind job, no image pulls): the
@@ -7,7 +7,20 @@
 #              NEGATIVE test (the bare defaults must FAIL — the upstream API
 #              server refuses to run without its bearer key), the
 #              securityContext shape (no runAsNonRoot — the s6 stage2 root
-#              window), kubeconform, and the LAN-address hygiene grep. The
+#              window), kubeconform, the declarative config (managed scope:
+#              the empty default renders none of it; a declared config
+#              renders the ConfigMap, HERMES_MANAGED_DIR and checksum/config;
+#              the literal-credential guard fires on credential keys and only
+#              on them, including the Webapp's dashboard.basic_auth keys),
+#              the Webapp switch (off renders no 'webapp' anywhere; loopback
+#              pins 127.0.0.1 with no port; expose adds the containerPort,
+#              the Service port and the sign-in env from a Secret; expose
+#              without a Secret, config.webapp.enabled/host/port, a
+#              non-loopback public_url without a Secret and a port clash
+#              fail; no webapp block renders as off), the pins (image.tag = v<appVersion> shaped vX.Y.Z,
+#              the kind-smoke default, the rendered version label, a
+#              CHANGELOG entry), the public-default hygiene grep (no Qwen model in the
+#              public chart) and the LAN-address hygiene grep. The
 #              full kind rehearsal (kind-smoke.sh) runs manually — it needs
 #              docker + kind + the published public packages; wiring it into
 #              CI is a documented post-flip follow-up.
@@ -75,10 +88,203 @@ jobs:
           helm template rel . --set apiServer.key=k \
             --set securityContext.runAsUser=65532 --show-only templates/deployment.yaml \
             | grep -A3 'securityContext:' | grep -q 'runAsUser: 65532'
-      - name: LAN-address hygiene (no RFC1918-shaped address in any phase-9 public artifact)
+      - name: declarative config (managed scope; the empty default renders none of it)
+        run: |
+          helm template rel . --set apiServer.key=k > /tmp/hermes-empty.yaml
+          if grep -qE 'kind: ConfigMap|HERMES_MANAGED_DIR|checksum/config|managed-config' /tmp/hermes-empty.yaml; then
+            echo "::error::the empty config default rendered managed-scope objects"
+            exit 1
+          fi
+          helm template rel . --set apiServer.key=k \
+            --set config.model.provider=custom \
+            --set config.model.default=inkling-2-mini-sq-10 \
+            --set config.model.base_url=http://engine:8080/v1 \
+            --set config.model.context_length=262144 \
+            --set-string 'config.model.api_key=${HERMES_MODEL_API_KEY}' > /tmp/hermes-cfg.yaml
+          grep -q 'kind: ConfigMap' /tmp/hermes-cfg.yaml
+          grep -q 'name: HERMES_MANAGED_DIR' /tmp/hermes-cfg.yaml
+          grep -q 'mountPath: /etc/hermes-managed' /tmp/hermes-cfg.yaml
+          grep -q 'checksum/config:' /tmp/hermes-cfg.yaml
+          grep -q 'context_length: 262144' /tmp/hermes-cfg.yaml
+          grep -qF 'api_key: ${HERMES_MODEL_API_KEY}' /tmp/hermes-cfg.yaml
+          /tmp/kubeconform -strict -summary /tmp/hermes-cfg.yaml
+      - name: literal-credential guard (negative and positive tests; the error never echoes the value)
+        run: |
+          # NEGATIVE: a literal under a credential key fails the render, and the
+          # message names the key path without the value.
+          for kv in config.model.api_key=literal-not-allowed \
+                    config.auxiliary.compression.API_KEY=literal-not-allowed \
+                    config.model.openai_api_key=literal-not-allowed \
+                    config.platforms.telegram.bot_token=literal-not-allowed \
+                    config.x.client_secret=literal-not-allowed \
+                    config.x.password=literal-not-allowed \
+                    config.providers.x.access_key=literal-not-allowed \
+                    config.x.private_key=literal-not-allowed \
+                    config.x.credentials=literal-not-allowed; do
+            if helm template rel . --set apiServer.key=k --set "$kv" > /tmp/guard.out 2>&1; then
+              echo "::error::the literal-credential guard failed to fire on ${kv%%=*}"
+              exit 1
+            fi
+            grep -qF "${kv%%=*} must not carry a literal credential" /tmp/guard.out
+            if grep -qF 'literal-not-allowed' /tmp/guard.out; then
+              echo "::error::the guard echoed the value for ${kv%%=*}"
+              exit 1
+            fi
+          done
+          # NEGATIVE: an HTTP Authorization header with a literal (the MCP
+          # server header shape) fails the same way.
+          for hv in 'Bearer literal-not-allowed' 'literal-not-allowed'; do
+            if helm template rel . --set apiServer.key=k \
+                --set-json "config.mcp_servers.t.headers={\"Authorization\":\"$hv\"}" > /tmp/guard.out 2>&1; then
+              echo "::error::the literal-credential guard failed to fire on headers.Authorization='${hv%% *} ...'"
+              exit 1
+            fi
+            grep -qF 'config.mcp_servers.t.headers.Authorization must not carry a literal credential' /tmp/guard.out
+            if grep -qF 'literal-not-allowed' /tmp/guard.out; then
+              echo "::error::the guard echoed the header value"
+              exit 1
+            fi
+          done
+          # POSITIVE: env refs, none and empty pass; keys that merely contain a
+          # credential word (max_tokens, tokenizer) are not credentials.
+          helm template rel . --set apiServer.key=k --set-string 'config.model.api_key=${HERMES_MODEL_API_KEY}' > /dev/null
+          helm template rel . --set apiServer.key=k --set config.model.api_key=none > /dev/null
+          helm template rel . --set apiServer.key=k --set config.model.max_tokens=4096 > /dev/null
+          helm template rel . --set apiServer.key=k --set config.model.tokenizer=x > /dev/null
+          helm template rel . --set apiServer.key=k \
+            --set-json 'config.mcp_servers.t.headers={"Authorization":"Bearer ${CHUDMAX_TICKETS_TOKEN}"}' > /dev/null
+      - name: "Webapp switch (off by default; loopback; exposed with a sign-in Secret; the guards)"
+        run: |
+          # OFF (the default): nothing about the Webapp renders.
+          helm template rel . --set apiServer.key=k > /tmp/hermes-wa-off.yaml
+          if grep -qi 'webapp' /tmp/hermes-wa-off.yaml; then
+            echo "::error::the default render mentions the Webapp"
+            exit 1
+          fi
+          # Loopback: the managed config pins enabled/host/port and telemetry
+          # off; no containerPort, no Service port, no sign-in env.
+          helm lint --strict . --set apiServer.key=k --set webapp.enabled=true
+          helm template rel . --set apiServer.key=k --set webapp.enabled=true > /tmp/hermes-wa-lb.yaml
+          grep -q 'kind: ConfigMap' /tmp/hermes-wa-lb.yaml
+          grep -q 'name: HERMES_MANAGED_DIR' /tmp/hermes-wa-lb.yaml
+          grep -q 'checksum/config:' /tmp/hermes-wa-lb.yaml
+          grep -qx '      host: 127.0.0.1' /tmp/hermes-wa-lb.yaml
+          grep -qx '      port: 9120' /tmp/hermes-wa-lb.yaml
+          grep -A2 'shared_metrics:' /tmp/hermes-wa-lb.yaml | grep -q 'enabled: false'
+          if grep -qE 'name: webapp|HERMES_DASHBOARD_BASIC_AUTH|public_url' /tmp/hermes-wa-lb.yaml; then
+            echo "::error::the loopback Webapp rendered a port, sign-in env or public_url"
+            exit 1
+          fi
+          # Exposed with a Secret: 0.0.0.0, the containerPort and the Service
+          # port named webapp, the sign-in env from the Secret (USERNAME
+          # required, the rest optional), still exactly one Service.
+          helm lint --strict . --set apiServer.key=k --set webapp.enabled=true \
+            --set webapp.expose=true --set webapp.auth.existingSecret=hermes-webapp-auth
+          helm template rel . --set apiServer.key=k --set webapp.enabled=true \
+            --set webapp.expose=true --set webapp.auth.existingSecret=hermes-webapp-auth > /tmp/hermes-wa-ex.yaml
+          grep -qx '      host: 0.0.0.0' /tmp/hermes-wa-ex.yaml
+          [ "$(grep -c -- '- name: webapp' /tmp/hermes-wa-ex.yaml)" = 2 ]
+          [ "$(grep -c '^kind: Service$' /tmp/hermes-wa-ex.yaml)" = 1 ]
+          for v in USERNAME PASSWORD PASSWORD_HASH SECRET; do
+            grep -q "key: HERMES_DASHBOARD_BASIC_AUTH_${v}\$" /tmp/hermes-wa-ex.yaml
+          done
+          [ "$(grep -c 'optional: true' /tmp/hermes-wa-ex.yaml)" = 3 ]
+          grep -q 'name: hermes-webapp-auth' /tmp/hermes-wa-ex.yaml
+          /tmp/kubeconform -strict -summary /tmp/hermes-wa-lb.yaml /tmp/hermes-wa-ex.yaml
+          # A release installed from 0.1.0 and upgraded with --reuse-values
+          # renders against values with no webapp (or config) block: that must
+          # render, and equal the default render (Webapp off).
+          helm template rel . --set apiServer.key=k --set webapp=null --set config=null > /tmp/hermes-wa-null.yaml
+          diff /tmp/hermes-wa-off.yaml /tmp/hermes-wa-null.yaml
+          # NEGATIVE guards, each by its message. neg <message> <helm args...>
+          neg() {
+            msg=$1; shift
+            if helm template rel . --set apiServer.key=k "$@" > /tmp/guard.out 2>&1; then
+              echo "::error::rendered but should fail ($msg): $*"
+              exit 1
+            fi
+            grep -qF "$msg" /tmp/guard.out
+          }
+          # expose without a sign-in Secret (upstream refuses to serve a
+          # non-loopback Webapp without a provider).
+          neg 'webapp.expose requires webapp.auth.existingSecret' \
+            --set webapp.enabled=true --set webapp.expose=true
+          # The chart owns webapp.enabled/host/port: config cannot set them,
+          # switch on or off (else config turns a listener on behind it).
+          neg 'config.webapp.enabled is chart-owned' --set config.webapp.enabled=true
+          neg 'config.webapp.host is chart-owned' --set config.webapp.host=0.0.0.0
+          neg 'config.webapp.port is chart-owned' --set webapp.enabled=true --set config.webapp.port=9300
+          # A non-loopback public_url with no Secret, in either mode (upstream
+          # turns sign-in on for it and exits the gateway without a provider).
+          neg 'config.webapp.public_url has a non-loopback host' \
+            --set webapp.enabled=true --set config.webapp.public_url=https://hermes.example.com
+          neg 'config.webapp.public_url has a non-loopback host' \
+            --set webapp.enabled=true --set config.webapp.public_url=http://127.0.0.2:9120
+          neg 'config.webapp.public_url is set but webapp.enabled is false' \
+            --set config.webapp.public_url=https://hermes.example.com
+          # One pod, one port space.
+          neg 'webapp.port must differ from apiServer.port' --set webapp.enabled=true --set webapp.port=8642
+          # POSITIVE: a loopback public_url, or any public_url with the Secret.
+          helm template rel . --set apiServer.key=k --set webapp.enabled=true \
+            --set config.webapp.public_url=http://127.0.0.1:19120 > /dev/null
+          helm template rel . --set apiServer.key=k --set webapp.enabled=true \
+            --set webapp.auth.existingSecret=hermes-webapp-auth \
+            --set config.webapp.public_url=https://hermes.example.com > /dev/null
+          # NEGATIVE: literal sign-in credentials in config are refused by key
+          # name, and the message never echoes the value.
+          for kv in config.dashboard.basic_auth.password=literal-not-allowed \
+                    config.dashboard.basic_auth.password_hash=literal-not-allowed \
+                    config.dashboard.basic_auth.secret=literal-not-allowed; do
+            if helm template rel . --set apiServer.key=k --set webapp.enabled=true \
+                --set "$kv" > /tmp/guard.out 2>&1; then
+              echo "::error::the literal-credential guard failed to fire on ${kv%%=*}"
+              exit 1
+            fi
+            grep -qF "${kv%%=*} must not carry a literal credential" /tmp/guard.out
+            if grep -qF 'literal-not-allowed' /tmp/guard.out; then
+              echo "::error::the guard echoed the value for ${kv%%=*}"
+              exit 1
+            fi
+          done
+      - name: "pins (image.tag = v<appVersion>, vX.Y.Z; kind-smoke default; rendered label; CHANGELOG entry)"
+        run: |
+          APP=$(awk '/^appVersion:/ {print $2}' Chart.yaml | tr -d '"')
+          VER=$(awk '/^version:/ {print $2}' Chart.yaml | tr -d '"')
+          # The first repository:/tag: under the top-level image: block.
+          img_key() { awk -v k="$1" '/^image:/ {i=1; next} i && /^[^ #]/ {exit} i && $1 == k":" {print $2; exit}' values.yaml | tr -d '"'; }
+          REPO=$(img_key repository)
+          TAG=$(img_key tag)
+          echo "Chart.yaml version=$VER appVersion=$APP; values.yaml image=$REPO:$TAG"
+          [ -n "$APP" ] && [ -n "$VER" ] && [ -n "$REPO" ] && [ -n "$TAG" ] \
+            || { echo "::error::could not read the pins"; exit 1; }
+          [ "$TAG" = "v$APP" ] \
+            || { echo "::error::values.yaml image.tag $TAG != v$APP (Chart.yaml appVersion)"; exit 1; }
+          echo "$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            || { echo "::error::image.tag $TAG is not vX.Y.Z (upstream publishes v-prefixed release tags)"; exit 1; }
+          grep -qF "HERMES_IMAGE=\"\${HERMES_IMAGE:-$REPO:$TAG}\"" kind-smoke.sh \
+            || { echo "::error::kind-smoke.sh does not default HERMES_IMAGE to $REPO:$TAG"; exit 1; }
+          LABELS=$(helm template rel . --set apiServer.key=k \
+            | grep -oE 'app\.kubernetes\.io/version: .*' | sort -u)
+          [ "$LABELS" = "app.kubernetes.io/version: \"$APP\"" ] \
+            || { echo "::error::rendered version labels are not all \"$APP\": $LABELS"; exit 1; }
+          # A released version has its own heading; before the tag, the
+          # [Unreleased] section names the chart version it will become.
+          if grep -qF "## [v$VER]" CHANGELOG.md; then
+            echo "CHANGELOG: released entry for v$VER"
+          elif [ "${GITHUB_REF_TYPE:-}" != "tag" ] \
+              && awk '/^## \[Unreleased\]/ {u=1; next} /^## / {u=0} u' CHANGELOG.md | grep -qF "Chart \`$VER\`"; then
+            echo "CHANGELOG: [Unreleased] entry for chart $VER"
+          else
+            echo "::error::CHANGELOG.md has no entry for chart $VER (a tag needs '## [v$VER] - <date>')"
+            exit 1
+          fi
+      - name: public-default hygiene (the public chart never names a Qwen model)
+        run: |
+          ! grep -RIni 'qwen' Chart.yaml values.yaml templates README.md CHANGELOG.md
+      - name: LAN-address hygiene (no RFC1918-shaped address in any public chart artifact)
         run: |
           ! grep -RInE '\b(10|172|192)\.[0-9]+\.[0-9]+\.[0-9]+\b' \
-            Chart.yaml values.yaml templates README.md .github/workflows/publish.yml
+            Chart.yaml values.yaml templates README.md CHANGELOG.md .github/workflows/publish.yml
 
   publish:
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || github.event_name == 'workflow_dispatch'

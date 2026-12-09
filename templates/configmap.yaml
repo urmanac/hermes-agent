@@ -1,0 +1,16 @@
+{{- if include "hermes-agent.managed" . }}
+{{- include "hermes-agent.assertNoLiteralSecrets" (dict "v" .Values.config "path" "config") }}
+# The declarative Hermes config: upstream's managed scope. Hermes overlays
+# these leaves on top of $HERMES_HOME/config.yaml at every load (managed wins
+# per leaf; unpinned siblings stay user-controlled) and refuses
+# `hermes config set` on a pinned key. Nothing here is written to the PVC.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hermes-agent.fullname" . }}-config
+  labels:
+    {{- include "hermes-agent.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- include "hermes-agent.managedConfig" . | nindent 4 }}
+{{- end }}

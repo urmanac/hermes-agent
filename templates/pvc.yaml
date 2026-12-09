@@ -7,6 +7,13 @@ metadata:
   name: {{ include "hermes-agent.fullname" . }}
   labels:
     {{- include "hermes-agent.labels" . | nindent 4 }}
+  {{- /* Keep the agent's data across `helm uninstall` (and any path that
+  deletes the release): Helm skips this object, so the PVC and everything in
+  HERMES_HOME outlive the release, and a reinstall with the same fullname
+  binds the same claim. To drop the data, delete the PVC by hand. A template
+  comment, so the rendered manifest carries only the annotation. */}}
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   accessModes:
     - ReadWriteOnce

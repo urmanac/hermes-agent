@@ -5,11 +5,11 @@ description: >-
   Deployment (Recreate — never two gateways on one data directory) with a
   persistent HERMES_HOME volume (/opt/data), exposing the keyed
   OpenAI-compatible API server (default :8642). No k8s API token, no RBAC,
-  no host mounts. Published from urmanac/hermes-agent since the phase-10
-  split.
+  no host mounts. Optional declarative config through upstream's managed
+  scope (a read-only ConfigMap overlay). Published from urmanac/hermes-agent.
 type: application
-version: 0.1.0
-appVersion: "0.23.4"
+version: 0.2.0
+appVersion: "1.0.0"
 
 # GHCR links the published chart package to this repo via this annotation.
 annotations:

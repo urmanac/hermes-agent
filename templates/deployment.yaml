@@ -1,6 +1,8 @@
 {{- if and .Values.apiServer.enabled (not .Values.apiServer.key) (not .Values.apiServer.existingSecret) }}
 {{- fail "hermes-agent: apiServer.enabled requires apiServer.key (a literal, rehearsal-only test strings acceptable) or apiServer.existingSecret (the placement path) — the upstream API server refuses to run without its bearer key" }}
 {{- end }}
+{{- include "hermes-agent.assertWebapp" . }}
+{{- $wa := include "hermes-agent.webapp" . | fromJson }}
 {{- $sc := merge (dict "seccompProfile" (dict "type" "RuntimeDefault")) (deepCopy (.Values.securityContext | default dict)) }}
 apiVersion: apps/v1
 kind: Deployment
@@ -13,6 +15,10 @@ spec:
   # Upstream's own rule: never run two gateway processes against one data
   # directory (session files and memory stores are single-writer, state.db is
   # SQLite). Recreate — never RollingUpdate with this chart's RWO PVC.
+  # Not compatible with a Flagger Canary, for now: Flagger runs a second
+  # Deployment from this pod spec, which would put two gateways on one claim
+  # (and one Telegram token). A canary needs header- or cookie-pinned routing
+  # and a data directory per instance; that is later work.
   strategy:
     type: Recreate
   selector:
@@ -22,6 +28,11 @@ spec:
     metadata:
       labels:
         {{- include "hermes-agent.selectorLabels" . | nindent 8 }}
+      {{- if include "hermes-agent.managed" . }}
+      annotations:
+        # Roll the pod when the declared config changes (Recreate: one gateway).
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+      {{- end }}
     spec:
       # No k8s API token, no RBAC: the agent has no cluster role here.
       automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
@@ -38,10 +49,11 @@ spec:
         - name: hermes
           image: {{ include "hermes-agent.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # The compose deployment shape: the s6-supervised gateway. Rendered as
-          # ARGS (entrypoint preserved) — k8s `command` would replace the image's
-          # entrypoint dispatcher (run #8's receipt). No args override = the
-          # interactive TUI — never what a Service-backed pod runs.
+          # The compose deployment shape: the gateway as the main program of
+          # the image's s6 /init. Rendered as ARGS (entrypoint preserved) — k8s
+          # `command` would replace the image's entrypoint dispatcher (run #8's
+          # receipt). No args override = the interactive TUI — never what a
+          # Service-backed pod runs.
           args:
             {{- toYaml .Values.args | nindent 12 }}
           env:
@@ -60,12 +72,44 @@ spec:
                   name: {{ include "hermes-agent.apiKeySecretName" . }}
                   key: {{ .Values.apiServer.existingSecretKey | default "API_SERVER_KEY" }}
             {{- end }}
+            {{- if include "hermes-agent.managed" . }}
+            # Upstream's managed-scope seam: Hermes reads config.yaml from this
+            # directory and overlays it on $HERMES_HOME/config.yaml.
+            - name: HERMES_MANAGED_DIR
+              value: {{ include "hermes-agent.managedDir" . }}
+            {{- end }}
+            {{- if and $wa.enabled $wa.existingSecret }}
+            # The Webapp's built-in sign-in (upstream's basic provider), read
+            # from the operator's Secret at container start: a rotated Secret
+            # takes effect on the next pod. PASSWORD (plaintext, hashed in
+            # memory) wins over PASSWORD_HASH; SECRET keeps sessions across
+            # restarts.
+            - name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $wa.existingSecret }}
+                  key: HERMES_DASHBOARD_BASIC_AUTH_USERNAME
+            {{- range list "PASSWORD" "PASSWORD_HASH" "SECRET" }}
+            - name: HERMES_DASHBOARD_BASIC_AUTH_{{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $wa.existingSecret }}
+                  key: HERMES_DASHBOARD_BASIC_AUTH_{{ . }}
+                  optional: true
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.apiServer.port }}
+            {{- if and $wa.enabled $wa.expose }}
+            # The Webapp on 0.0.0.0 (sign-in required upstream); unexposed, it
+            # listens on the pod's loopback and only port-forward reaches it.
+            - name: webapp
+              containerPort: {{ int $wa.port }}
+            {{- end }}
           {{- if .Values.apiServer.enabled }}
           # Probes ride the PUBLIC cheap route (no auth needed by design):
           # GET /health → {"status": "ok"}. /health/detailed is the
@@ -95,9 +139,19 @@ spec:
           volumeMounts:
             - name: home
               mountPath: /opt/data
+            {{- if include "hermes-agent.managed" . }}
+            - name: managed-config
+              mountPath: {{ include "hermes-agent.managedDir" . }}
+              readOnly: true
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
         - name: home
           persistentVolumeClaim:
             claimName: {{ include "hermes-agent.fullname" . }}
+        {{- if include "hermes-agent.managed" . }}
+        - name: managed-config
+          configMap:
+            name: {{ include "hermes-agent.fullname" . }}-config
+        {{- end }}
