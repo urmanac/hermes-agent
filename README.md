@@ -444,3 +444,15 @@ no LICENSE — neither is acceptable for a chart that must consume current
 upstream images and be published. Our chart is minimal on purpose: the image is upstream's
 contract, the interface is one Service, the persistence story is upstream's own
 `hermes backup`/`hermes import`.
+
+## License
+
+This chart is licensed under the [Apache License 2.0](LICENSE); see
+[NOTICE](NOTICE). Copyright 2026 The Urmanac Authors.
+
+The chart contains no upstream code. The `nousresearch/hermes-agent` image it
+deploys is pulled from upstream at install time. Hermes Agent itself is MIT
+(Copyright (c) 2025 Nous Research), and curl, in the Helm test hook's
+`curlimages/curl` image, is under the curl license. Each image also bundles
+other third-party software (for example s6-overlay and Chromium in the Hermes
+image) under their own licenses; the chart does not redistribute either image.
