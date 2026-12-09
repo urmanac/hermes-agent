@@ -39,9 +39,9 @@ args: ["gateway", "run"]
 # MANDATORY upstream for every deployment (even loopback). GET /health is the
 # public cheap route (no auth) and is what the probes use; /health/detailed is
 # the authenticated readiness check operators may want for control planes.
-# The dashboard (HERMES_DASHBOARD=1, :9119) and webapp (:9120) fail closed on
-# non-loopback binds without an auth provider (the June 2026 hardening) — they
-# are OFF here; enabling them is an operator recipe in the README, not a knob.
+# The Webapp (:9120, served by this same gateway process) is the `webapp`
+# block below, off by default. The older dashboard (HERMES_DASHBOARD=1, :9119)
+# is deprecated upstream and not wired by the chart.
 apiServer:
   enabled: true
   port: 8642
@@ -84,8 +84,8 @@ terminationGracePeriodSeconds: 60
 
 # Passthrough for everything the chart does not first-class: HERMES_UID /
 # HERMES_GID (the stage2 remap; default UID 10000), provider API keys,
-# API_SERVER_CORS_ORIGINS, HERMES_DASHBOARD=1 + its auth vars, etc. Direct
-# environment overrides .env values (documented upstream).
+# API_SERVER_CORS_ORIGINS, etc. Direct environment overrides .env values
+# (documented upstream). The Webapp's sign-in vars come from webapp.auth.
 extraEnv: []
 
 # Pod-level securityContext passthrough. The default always includes
@@ -99,6 +99,48 @@ securityContext: {}
 test:
   enabled: true
 
+# The Webapp: Hermes Desktop in a browser, served by the gateway this pod
+# already runs (`gateway run`, the same container; no new process, no new
+# image). Access to it equals `kubectl exec` as the hermes user: a shell in
+# the pod, config.yaml read/replace, .env reveal/write, backup download.
+# The chart owns webapp.enabled/host/port: a render guard refuses them under
+# config.webapp whether this switch is on or off, so config cannot turn the
+# Webapp on behind it. When enabled, the chart pins them in the managed
+# config (above) and
+# telemetry.shared_metrics.enabled: false unless `config` declares a
+# telemetry block itself (Desktop's first-run screen can ask to turn it on).
+# The chart never sets webapp.public_url: a non-loopback public_url with no
+# sign-in provider makes the whole gateway exit (status 78), so a guard
+# refuses config.webapp.public_url with a non-loopback host unless
+# auth.existingSecret is set, and any public_url with the switch off.
+# README "Webapp".
+webapp:
+  # Explicit off: renders nothing new; the pod is identical to the chart
+  # without this block (config.webapp.enabled/host/port are refused, so
+  # config cannot turn it on instead).
+  enabled: false
+  port: 9120
+  # false = listens on 127.0.0.1 in the pod. Reach it with
+  #         `kubectl port-forward`; no sign-in page (the credential is the
+  #         session token in /opt/data/webapp/session-token, for API clients;
+  #         a browser cannot get in this way). Other pods and Services cannot
+  #         reach a loopback socket. port must differ from apiServer.port.
+  # true  = listens on 0.0.0.0, the chart's Service gets a `webapp` port, and
+  #         upstream requires sign-in (no off switch): auth.existingSecret is
+  #         then mandatory and a render guard enforces it.
+  expose: false
+  auth:
+    # A Secret whose keys are named like the env vars, read via secretKeyRef:
+    # HERMES_DASHBOARD_BASIC_AUTH_USERNAME (required), and
+    # HERMES_DASHBOARD_BASIC_AUTH_PASSWORD (plaintext, hashed in memory; wins)
+    # or HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH (scrypt$...), plus
+    # HERMES_DASHBOARD_BASIC_AUTH_SECRET (random; without it sessions end on
+    # restart). The env is read at start: rotate = update the Secret, restart
+    # the pod. Used only when sign-in is on: expose: true, or a non-loopback
+    # config.webapp.public_url. In plain loopback mode upstream has no sign-in
+    # and refuses password login, so the Secret is ignored there.
+    existingSecret: ""
+
 # Declarative Hermes config (upstream's managed scope). Rendered as
 # config.yaml into a ConfigMap mounted read-only at /etc/hermes-managed and
 # selected with HERMES_MANAGED_DIR. Hermes overlays these leaves on top of
@@ -110,7 +152,8 @@ test:
 # Credentials never go here: write "${ENV_VAR}" and feed ENV_VAR from a Secret
 # via extraEnv. A render guard rejects a literal value under these key names
 # (case-insensitive, alone or as "<prefix>_<name>"): api_key, access_key,
-# secret_key, private_key, token, secret, password, credential(s); "", "none"
+# secret_key, private_key, token, secret, password, password_hash,
+# credential(s) (so dashboard.basic_auth.password/password_hash/secret too); "", "none"
 # and "${VAR}" pass. An `authorization` key (an HTTP header) may also hold
 # "Bearer ${VAR}". It checks key names only; a secret under any other key
 # name is not caught.

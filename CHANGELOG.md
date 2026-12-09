@@ -32,8 +32,46 @@ Chart `0.2.0`.
   other path that deletes the release) leaves the PVC and the agent's data in
   place; a reinstall with the same name binds it again. Delete the PVC by hand
   to drop the data.
+- `webapp`: a switch for upstream's Webapp (Hermes Desktop in a browser),
+  served by the gateway the pod already runs. **Off by default**: with
+  `webapp.enabled: false` the render is byte-identical to the chart without
+  the switch. The chart owns `webapp.enabled`, `webapp.host` and
+  `webapp.port`: a render guard refuses them under `config.webapp`, on or off,
+  so `config` cannot bypass the switch. When on, the chart pins them in the
+  managed config (it never sets `public_url`) and `telemetry.shared_metrics.enabled: false`
+  unless `config` declares `telemetry`; the managed ConfigMap, mount and
+  `HERMES_MANAGED_DIR` now render when `config` is non-empty or the Webapp is
+  on. `webapp.expose: false` (default) listens on the pod's loopback, reached
+  with `kubectl port-forward` and the session token, no sign-in.
+  `webapp.expose: true` listens on 0.0.0.0, adds a `webapp` containerPort and
+  a `webapp` port on the existing Service (no second Service), and requires
+  `webapp.auth.existingSecret`: a Secret whose `HERMES_DASHBOARD_BASIC_AUTH_*`
+  keys feed upstream's username/password sign-in via `secretKeyRef`. Render
+  guards refuse `expose` without that Secret; a `config.webapp.public_url`
+  whose host is not loopback without that Secret, in either mode (upstream
+  exits the whole gateway on it with no sign-in provider); any
+  `config.webapp.public_url` with the switch off; and `webapp.port` equal to
+  `apiServer.port`. Templates read the `webapp` block defensively, so a 0.1.0
+  release upgraded with `--reuse-values` (whose stored values have no
+  `webapp` block) renders as Webapp off. Webapp access equals `kubectl exec`
+  as the hermes user (README "Webapp").
+- The literal-credential guard also refuses `password_hash` keys, so a
+  literal `dashboard.basic_auth.password`, `password_hash` or `secret` in
+  `config` fails the render.
 
 ### Changed
+
+- The README's `HERMES_DASHBOARD=1` / `:9119` dashboard recipe (deprecated
+  upstream) is replaced by the "Webapp (off by default)" section.
+- `kind-smoke.sh` gains Webapp legs on the same release: off (no 9120
+  listener, no `webapp` key), loopback (token-authenticated API through
+  port-forward, refused without it or with a foreign `Host`, unreachable from
+  another pod), exposed with a generated rehearsal Secret (sign-in required,
+  password login through the Service) and back off; the API on 8642 is checked
+  unchanged in each.
+- The `validate` job checks the Webapp renders (off, loopback, exposed),
+  their guards, and that a render with no `webapp` block equals the default
+  render.
 
 - Upstream image `v0.23.4` → `v1.0.0` (`image.tag`), and `appVersion`
   `0.23.4` → `1.0.0`.

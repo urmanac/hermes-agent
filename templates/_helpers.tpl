@@ -49,7 +49,9 @@ image-provenance.json there, and a directory mount would shadow them. */}}
 (case-insensitive) is one of these names, alone or with a "<prefix>_" in
 front (openai_api_key, bot_token, client_secret): api_key/apikey,
 access_key/accesskey, secret_key/secretkey, private_key/privatekey, token,
-secret, password, credential(s); or authorization (an HTTP header). Such a
+secret, password, password_hash, credential(s); or authorization (an HTTP
+header). password_hash covers the Webapp sign-in's dashboard.basic_auth
+block, whose password and secret the older names already catch. Such a
 leaf must be an env reference "${VAR}" (expanded by Hermes against the
 container environment, fed from a Secret via extraEnv), the empty string,
 "none", or null; an authorization leaf may also be "Bearer ${VAR}". Keys that
@@ -66,13 +68,102 @@ failure names the key path, never the value. */}}
 {{- include "hermes-agent.assertNoLiteralSecrets" (dict "v" $v "path" $p) -}}
 {{- else if and (regexMatch "(?i)^authorization$" (toString $k)) (not (kindIs "invalid" $v)) (not (regexMatch "^(|none|(Bearer )?\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})$" (toString $v))) -}}
 {{- fail (printf "hermes-agent: %s must not carry a literal credential; write \"Bearer ${ENV_VAR}\" and feed ENV_VAR from a Secret via extraEnv" $p) -}}
-{{- else if and (regexMatch "(?i)^(.*_)?(api_?key|access_?key|secret_?key|private_?key|token|secret|password|credentials?)$" (toString $k)) (not (kindIs "invalid" $v)) (not (regexMatch "^(|none|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})$" (toString $v))) -}}
+{{- else if and (regexMatch "(?i)^(.*_)?(api_?key|access_?key|secret_?key|private_?key|token|secret|password|password_?hash|credentials?)$" (toString $k)) (not (kindIs "invalid" $v)) (not (regexMatch "^(|none|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})$" (toString $v))) -}}
 {{- fail (printf "hermes-agent: %s must not carry a literal credential; write \"${ENV_VAR}\" and feed ENV_VAR from a Secret via extraEnv" $p) -}}
 {{- end -}}
 {{- end -}}
 {{- else if kindIs "slice" .v -}}
 {{- range $i, $item := .v -}}
 {{- include "hermes-agent.assertNoLiteralSecrets" (dict "v" $item "path" (printf "%s[%d]" $path $i)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The webapp block, read defensively and normalized, as JSON: use it as
+`include "hermes-agent.webapp" . | fromJson`. A release first installed from
+chart 0.1.0 and upgraded with `helm upgrade --reuse-values` renders against
+0.1.0's values, which have no webapp block at all; every template reads the
+Webapp through this helper so a missing block (or auth block) means off, with
+the defaults below, never a nil-pointer render failure. */}}
+{{- define "hermes-agent.webapp" -}}
+{{- $w := .Values.webapp | default dict -}}
+{{- $a := get $w "auth" | default dict -}}
+{{- dict "enabled" (get $w "enabled" | default false) "expose" (get $w "expose" | default false) "port" (ternary (get $w "port") 9120 (hasKey $w "port")) "existingSecret" (get $a "existingSecret" | default "") | toJson -}}
+{{- end -}}
+
+{{/* Whether the managed scope renders (the ConfigMap, HERMES_MANAGED_DIR, the
+mount, checksum/config): a declared config, or the Webapp switch, which pins
+its own keys there. Empty string = no. */}}
+{{- define "hermes-agent.managed" -}}
+{{- $wa := include "hermes-agent.webapp" . | fromJson -}}
+{{- if or .Values.config $wa.enabled -}}true{{- end -}}
+{{- end -}}
+
+{{/* The managed config.yaml: .Values.config as declared, plus, when
+webapp.enabled, the chart-owned Webapp keys (enabled, host, port; the
+assertWebapp guard refuses them under .Values.config.webapp; public_url is
+never set here) and telemetry.shared_metrics.enabled: false unless
+.Values.config declares a telemetry block itself. With webapp.enabled false
+this is toYaml .Values.config unchanged. */}}
+{{- define "hermes-agent.managedConfig" -}}
+{{- $wa := include "hermes-agent.webapp" . | fromJson -}}
+{{- $cfg := deepCopy (.Values.config | default dict) -}}
+{{- if $wa.enabled -}}
+{{- $w := dict -}}
+{{- if kindIs "map" (get $cfg "webapp") -}}
+{{- $w = get $cfg "webapp" -}}
+{{- end -}}
+{{- $_ := set $w "enabled" true -}}
+{{- $_ := set $w "host" (ternary "0.0.0.0" "127.0.0.1" (and $wa.expose true)) -}}
+{{- $_ := set $w "port" (int $wa.port) -}}
+{{- $_ := set $cfg "webapp" $w -}}
+{{- if not (hasKey $cfg "telemetry") -}}
+{{- $_ := set $cfg "telemetry" (dict "shared_metrics" (dict "enabled" false)) -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $cfg -}}
+{{- end -}}
+
+{{/* Webapp render guards. The chart owns webapp.enabled/host/port: under
+config.webapp they would bypass the switch (a 0.0.0.0 listener with no
+sign-in guard and no port) and are refused whether or not the switch is on.
+config.webapp.public_url is refused with the switch off (it does nothing
+there). With the switch on: expose (0.0.0.0) forces sign-in upstream with no
+off switch and the Webapp refuses to start without a provider, so expose needs
+the Secret; a public_url whose host is not loopback (localhost, 127.0.0.1,
+[::1]) turns the same sign-in gate on even on a loopback bind, and with no
+provider the whole gateway exits 78, so it needs the Secret too, in either
+mode; and webapp.port must differ from apiServer.port (one pod, one port
+space). */}}
+{{- define "hermes-agent.assertWebapp" -}}
+{{- $w := include "hermes-agent.webapp" . | fromJson -}}
+{{- $cw := get (.Values.config | default dict) "webapp" -}}
+{{- $pub := "" -}}
+{{- if kindIs "map" $cw -}}
+{{- range $k := list "enabled" "host" "port" -}}
+{{- if hasKey $cw $k -}}
+{{- fail (printf "hermes-agent: config.webapp.%s is chart-owned; use webapp.enabled, webapp.expose (host) and webapp.port instead" $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $pub = get $cw "public_url" | default "" | toString -}}
+{{- end -}}
+{{- if and $pub (not $w.enabled) -}}
+{{- fail "hermes-agent: config.webapp.public_url is set but webapp.enabled is false; turn the Webapp on with webapp.enabled or drop public_url" -}}
+{{- end -}}
+{{- if $w.enabled -}}
+{{- if not (or (kindIs "float64" $w.port) (kindIs "int64" $w.port) (kindIs "int" $w.port)) -}}
+{{- fail "hermes-agent: webapp.port must be a port number (1-65535)" -}}
+{{- else if or (lt (int $w.port) 1) (gt (int $w.port) 65535) -}}
+{{- fail "hermes-agent: webapp.port must be a port number (1-65535)" -}}
+{{- end -}}
+{{- if and .Values.apiServer.enabled (eq (int $w.port) (int .Values.apiServer.port)) -}}
+{{- fail "hermes-agent: webapp.port must differ from apiServer.port" -}}
+{{- end -}}
+{{- if and $w.expose (not $w.existingSecret) -}}
+{{- fail "hermes-agent: webapp.expose requires webapp.auth.existingSecret (a Secret with HERMES_DASHBOARD_BASIC_AUTH_USERNAME and _PASSWORD or _PASSWORD_HASH, plus _SECRET); upstream forces sign-in on a non-loopback bind and refuses to serve the Webapp without a provider" -}}
+{{- end -}}
+{{- if and $pub (not (regexMatch "(?i)^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/.*)?$" $pub)) (not $w.existingSecret) -}}
+{{- fail "hermes-agent: config.webapp.public_url has a non-loopback host and there is no webapp.auth.existingSecret; upstream turns sign-in on for it and exits the whole gateway (status 78) without a sign-in provider. Set webapp.auth.existingSecret or drop public_url" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

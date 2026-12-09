@@ -40,5 +40,24 @@ Reachability (NetworkPolicy):
 
 The TUI/CLI is interactive-only — reach it with kubectl exec (the image's exec
 shim drops root callers to UID 10000, so files land with the right ownership).
-The dashboard/webapp stay off by default (upstream fails closed on non-loopback
-binds without an auth provider); the README documents the enable recipes.
+{{- $wa := include "hermes-agent.webapp" . | fromJson }}
+{{- if $wa.enabled }}
+{{- if $wa.expose }}
+The Webapp is ON, exposed: 0.0.0.0:{{ int $wa.port }}, Service port "webapp", sign-in
+with the username and password from the Secret {{ $wa.existingSecret }}. From a laptop:
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "hermes-agent.fullname" . }} 19120:{{ int $wa.port }}
+then open http://127.0.0.1:19120 and sign in.
+{{- else }}
+The Webapp is ON, loopback only: 127.0.0.1:{{ int $wa.port }} in the pod, no sign-in page.
+A browser cannot get in through port-forward: upstream refuses the one-use
+launch link there and a loopback Webapp has no password sign-in. The credential is
+/opt/data/webapp/session-token, sent as the X-Hermes-Session-Token header by
+API clients (and, untested, Desktop's "Session token" connection) through:
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ include "hermes-agent.fullname" . }} 19120:{{ int $wa.port }}
+For a browser, use webapp.expose with webapp.auth.existingSecret.
+{{- end }}
+Access to the Webapp equals kubectl exec as the hermes user.
+{{- else }}
+The Webapp is off (webapp.enabled: false, the default); the README's "Webapp"
+section covers turning it on.
+{{- end }}

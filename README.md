@@ -43,9 +43,10 @@ Upstream tag bumps are manual (chart tag + this README).
 `API_SERVER_KEY` (mandatory upstream for every deployment — the template guard
 enforces it here). `GET /health` is the public cheap route — the probes and the
 Helm test hook ride it; `/health/detailed` is the authenticated readiness check
-(operators, not probes). The **dashboard** (`HERMES_DASHBOARD=1`, :9119) and the
-**webapp** (:9120) fail closed on non-loopback binds without an auth provider
-(the June 2026 hardening) — off by default here; enable recipes below. The
+(operators, not probes). The **Webapp** (:9120, served by the same gateway
+process) is an optional second surface, off by default (`webapp`, below). The
+older **dashboard** (`HERMES_DASHBOARD=1`, :9119) is deprecated upstream and
+not wired by the chart. The
 **TUI/CLI** is interactive-only: `kubectl exec <pod> -- hermes …` (the image's
 exec shim drops root callers to UID 10000, so writes land with the right
 ownership). The messaging gateway (Telegram etc.) is egress, not an ingress
@@ -80,15 +81,22 @@ the chart re-applies it to every pod, including one on a fresh volume.
 | `storage.size` / `storageClass` | `2Gi` / `""` | empty class = cluster default (kind: local-path); the PVC is kept on uninstall (below) |
 | `resources` | req 500m/1Gi, lim 4Gi | upstream minimums: 1 GB mem, 1 core |
 | `terminationGracePeriodSeconds` | `60` | SIGTERM drain (runs persist as `interrupted`) |
-| `extraEnv` | `[]` | HERMES_UID/GID, provider keys, CORS, dashboard vars, and the Secret-fed vars that `config` references |
+| `extraEnv` | `[]` | HERMES_UID/GID, provider keys, CORS, and the Secret-fed vars that `config` references |
 | `config` | `{}` | declarative Hermes config: the managed-scope overlay (a read-only ConfigMap at `/etc/hermes-managed`, `HERMES_MANAGED_DIR`); `${VAR}` refs for credentials; empty renders nothing |
+| `webapp.enabled` | `false` | the Webapp switch; off renders nothing new (README "Webapp"); the chart owns `webapp.enabled`/`host`/`port`, so `config.webapp` may not set them |
+| `webapp.port` | `9120` | the Webapp listener's port in the pod; must differ from `apiServer.port` |
+| `webapp.expose` | `false` | `false`: 127.0.0.1, port-forward only, no sign-in page (API clients with the session token); `true`: 0.0.0.0, a `webapp` port on the Service, sign-in required |
+| `webapp.auth.existingSecret` | `""` | Secret with the `HERMES_DASHBOARD_BASIC_AUTH_*` keys; required when `expose` or with a non-loopback `config.webapp.public_url`; ignored otherwise |
 | `securityContext` | `{}` | merged over `seccompProfile: RuntimeDefault` |
 | `test.enabled` | `true` | the Helm test hook (`/health` + bearer `/v1/models`) |
 
 A render guard fails the template when `apiServer.enabled` but neither
 `apiServer.key` nor `apiServer.existingSecret` is set — the upstream API server
 refuses to run without a key, so a silent broken render is worse than a loud one.
-A second guard refuses literal credentials in `config` (below).
+A second guard refuses literal credentials in `config` (below). The Webapp
+guards refuse `webapp.expose` without `webapp.auth.existingSecret`, the
+chart-owned keys under `config.webapp`, a non-loopback `public_url` without
+the Secret, and `webapp.port` equal to `apiServer.port` (below).
 
 ## Declarative config (`config`, chart 0.2.0)
 
@@ -127,7 +135,7 @@ extraEnv:
   environment second, so keep the same name out of `.env`. A render guard
   fails the template when a key whose whole name (case-insensitive) is
   `api_key`/`apikey`, `access_key`, `secret_key`, `private_key`, `token`,
-  `secret`, `password` or `credential(s)`, alone or with a `<prefix>_`
+  `secret`, `password`, `password_hash` or `credential(s)`, alone or with a `<prefix>_`
   (`openai_api_key`, `bot_token`), holds anything but `${VAR}`, `none` or `""`. An `authorization` key (an HTTP
   header such as an MCP server's `headers.Authorization`) may also hold
   `Bearer ${VAR}`. The error names the key path, never the value. `max_tokens`
@@ -146,6 +154,181 @@ extraEnv:
 - **Flux `postBuild.substitute`.** If a Flux Kustomization that applies the
   HelmRelease substitutes variables, it replaces `${HERMES_MODEL_API_KEY}`
   before Helm sees it. Escape it as `$${HERMES_MODEL_API_KEY}` there.
+
+## Webapp (off by default)
+
+The Webapp is Hermes Desktop in a browser. The gateway this pod already runs
+(`gateway run`) serves it on its own listener when the config key
+`webapp.enabled` is true: same container, same process, no new image (the
+bundle ships in the upstream image). The chart switch is `webapp.enabled`;
+it is **off by default** and an install that leaves it off renders exactly
+what it rendered before the switch existed.
+
+**Access to the Webapp equals `kubectl exec` as the hermes user.** Whoever is
+in gets a shell in the pod as UID 10000, can read and replace `config.yaml`,
+reveal and write `.env`, download a backup zip (which includes `.env` and
+`auth.json`), and add MCP servers, plugins and messaging channels. Keys the
+chart pins in the managed config cannot be changed from it; everything else
+under `/opt/data` can. Turn it on for ad-hoc work, not as a standing service.
+
+The chart owns `webapp.enabled`, `webapp.host` and `webapp.port`. A render
+guard refuses them under `config.webapp`, whether the switch is on or off, so
+`config` cannot start a listener behind the switch's back (someone with
+`kubectl exec` can still edit the PVC's `config.yaml`; that is the same access
+the Webapp grants). When on, the chart pins them in the managed config:
+`webapp.enabled: true`, `webapp.host` (127.0.0.1 or 0.0.0.0, from `expose`)
+and `webapp.port`. It also pins
+`telemetry.shared_metrics.enabled: false` unless `config` declares a
+`telemetry` block itself, so a consent click in Desktop's first-run screen
+cannot start uploads from the pod. The API server on 8642 is a separate
+listener and does not change.
+
+### Two modes
+
+| | `expose: false` (loopback) | `expose: true` |
+|---|---|---|
+| Listens on | `127.0.0.1:<port>` in the pod | `0.0.0.0:<port>` |
+| Reached by | `kubectl port-forward` only; other pods and Services cannot reach a loopback socket | port-forward, or other pods through the chart's Service (port `webapp`) |
+| Sign-in | none, and no browser path through port-forward; API clients send the session token in `/opt/data/webapp/session-token` | required upstream (no off switch): username/password from `webapp.auth.existingSecret` |
+| Other protection | requests with a non-loopback `Host` header get 400 | the `Host` check is skipped on 0.0.0.0; only the sign-in protects it |
+| containerPort / Service port | none | `webapp` on both |
+
+`expose: true` without `webapp.auth.existingSecret` fails the render: upstream
+refuses to serve a non-loopback Webapp without a sign-in provider (the gateway
+keeps running, the Webapp does not). The chart never adds a second Service:
+one named like `<release>-webapp` would inject `*_WEBAPP_SERVICE_*` variables
+into the pod. The chart renders no NetworkPolicy; with `expose: true`, any pod
+that can reach the Service reaches the sign-in page, so restrict it with your
+own policy if that matters. Upstream documents username/password sign-in for
+trusted networks only; do not publish it to the internet.
+
+### The sign-in Secret
+
+Keys are named like the env vars and read with `secretKeyRef` (the same
+pattern as any other Secret-fed variable). `HERMES_DASHBOARD_BASIC_AUTH_USERNAME`
+is required. Give either `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` (plaintext,
+hashed in memory at start; it wins if both are present) or
+`HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH` (`scrypt$...`, as
+`hermes webapp password` writes it). Add `HERMES_DASHBOARD_BASIC_AUTH_SECRET`
+(random); without it, every restart ends every session. The Secret is used
+only when sign-in is on: `expose: true`, or a non-loopback
+`config.webapp.public_url` (below). In plain loopback mode upstream has no
+sign-in gate and refuses password login, so the Secret's env is injected but
+ignored.
+
+```sh
+kubectl -n <ns> create secret generic hermes-webapp-auth \
+  --from-literal=HERMES_DASHBOARD_BASIC_AUTH_USERNAME=admin \
+  --from-literal=HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="$(openssl rand -hex 16)" \
+  --from-literal=HERMES_DASHBOARD_BASIC_AUTH_SECRET="$(openssl rand -base64 32)"
+# read the password back when you need it:
+kubectl -n <ns> get secret hermes-webapp-auth \
+  -o jsonpath='{.data.HERMES_DASHBOARD_BASIC_AUTH_PASSWORD}' | base64 -d; echo
+```
+
+Literal sign-in values in `config` (`dashboard.basic_auth.password`,
+`password_hash`, `secret`) are refused by the credential guard; use the Secret.
+
+### Turning it on
+
+Helm values, loopback (no Secret needed):
+
+```yaml
+webapp:
+  enabled: true
+```
+
+Helm values, exposed with sign-in:
+
+```yaml
+webapp:
+  enabled: true
+  expose: true
+  auth:
+    existingSecret: hermes-webapp-auth
+```
+
+The same through a Flux `HelmRelease`:
+
+```yaml
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: hermes
+  namespace: <ns>
+spec:
+  # chart / chartRef as in your existing release
+  values:
+    webapp:
+      enabled: true      # false (the default) turns it back off
+      expose: true       # omit for loopback / port-forward only
+      auth:
+        existingSecret: hermes-webapp-auth
+```
+
+A change rolls the pod (the managed config's `checksum/config`).
+
+### Reaching it
+
+```sh
+kubectl -n <ns> port-forward deploy/<name> 19120:9120
+```
+
+Local port 19120 avoids Desktop's own 9120 on the same laptop.
+
+- **Exposed mode.** Open `http://127.0.0.1:19120` in a browser and sign in
+  with the Secret's username and password. Other pods reach it at
+  `http://<name>.<ns>.svc:9120`.
+- **Loopback mode.** A browser has no supported way in through port-forward:
+  there is no sign-in page, upstream refuses password login on a loopback
+  Webapp, and the one-use launch link is refused (below). For a browser, use
+  exposed mode. The credential is the session token, for API clients, read
+  with exec (it is a credential: do not paste it into chat or logs):
+
+  ```sh
+  kubectl -n <ns> exec deploy/<name> -- cat /opt/data/webapp/session-token
+  ```
+
+  API clients send it as the `X-Hermes-Session-Token` header. The token is
+  replaced by `hermes webapp --sign-out` and whenever the Webapp listener fails
+  to start, so a saved copy can go stale. The one-use link that
+  `hermes webapp --no-open` prints does not work through port-forward (upstream
+  accepts it only from a connection owned by the hermes user; port-forwarded
+  connections are not).
+
+**Desktop as a Remote machine.** Settings, Machines, Add connection, Remote
+machine, Gateway URL `http://127.0.0.1:19120` (through the port-forward).
+In exposed mode choose **Sign in**. In loopback mode choose **Session token**
+and paste the token file's contents; this path matches upstream's code but
+has not been tested end to end with this chart (untested).
+
+### Rotating the password
+
+Update the Secret, then restart the pod: the env is read at container start.
+
+```sh
+kubectl -n <ns> create secret generic hermes-webapp-auth --dry-run=client -o yaml \
+  --from-literal=HERMES_DASHBOARD_BASIC_AUTH_USERNAME=admin \
+  --from-literal=HERMES_DASHBOARD_BASIC_AUTH_PASSWORD="$(openssl rand -hex 16)" \
+  --from-literal=HERMES_DASHBOARD_BASIC_AUTH_SECRET="$(openssl rand -base64 32)" \
+  | kubectl apply -f -
+kubectl -n <ns> rollout restart deploy/<name>
+```
+
+A changed password (or secret) ends existing sessions.
+
+### `public_url`
+
+The chart never sets `webapp.public_url`. You may set `config.webapp.public_url`
+yourself (for a reverse proxy or tunnel), with one hard edge upstream: a
+`public_url` whose host is not loopback turns sign-in on even on a loopback
+bind, and with no sign-in provider the **whole gateway exits** (status 78),
+API server and messaging included, not just the Webapp. So the chart refuses
+the render for a `public_url` whose host is not `localhost`, `127.0.0.1` or
+`[::1]` unless `webapp.auth.existingSecret` is set, in either mode. A provider
+configured some other way (in the PVC's `config.yaml`, or an OAuth plugin) is
+invisible to the chart; set the Secret anyway, or leave `public_url` unset.
+`config.webapp.public_url` with `webapp.enabled: false` is refused too.
 
 ## The PVC is kept (`helm.sh/resource-policy: keep`, chart 0.2.0)
 
@@ -224,17 +407,6 @@ the new image migrates `config.yaml` (schema 54 → 57) and `state.db` (33 → 3
 on the PVC, one way. Take a `hermes backup` first; roll back by restoring that
 backup, not by reverting the tag. `FROM_IMAGE=… ./kind-smoke.sh` rehearses the
 upgrade on kind.
-
-**Dashboard / webapp** (off by default — upstream fails closed without an auth
-provider; pick one):
-
-```sh
-# username/password (self-hosted):
---set extraEnv[0].name=HERMES_DASHBOARD --set extraEnv[0].value=1
---set extraEnv[1].name=HERMES_DASHBOARD_BASIC_AUTH_USERNAME --set extraEnv[1].value=admin
---set extraEnv[2].name=HERMES_DASHBOARD_BASIC_AUTH_PASSWORD --set extraEnv[2].value=<from-a-Secret-at-placement>
-# (9119 dashboard / 9120 webapp; publish via a Service/Gateway at placement)
-```
 
 **Reachability:** the mcp chart's default ingress NetworkPolicy admits
 same-namespace pods to the ticket server — install this chart into the mcp

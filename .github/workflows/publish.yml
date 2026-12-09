@@ -11,7 +11,13 @@
 #              the empty default renders none of it; a declared config
 #              renders the ConfigMap, HERMES_MANAGED_DIR and checksum/config;
 #              the literal-credential guard fires on credential keys and only
-#              on them), the pins (image.tag = v<appVersion> shaped vX.Y.Z,
+#              on them, including the Webapp's dashboard.basic_auth keys),
+#              the Webapp switch (off renders no 'webapp' anywhere; loopback
+#              pins 127.0.0.1 with no port; expose adds the containerPort,
+#              the Service port and the sign-in env from a Secret; expose
+#              without a Secret, config.webapp.enabled/host/port, a
+#              non-loopback public_url without a Secret and a port clash
+#              fail; no webapp block renders as off), the pins (image.tag = v<appVersion> shaped vX.Y.Z,
 #              the kind-smoke default, the rendered version label, a
 #              CHANGELOG entry), the public-default hygiene grep (no Qwen model in the
 #              public chart) and the LAN-address hygiene grep. The
@@ -147,6 +153,99 @@ jobs:
           helm template rel . --set apiServer.key=k --set config.model.tokenizer=x > /dev/null
           helm template rel . --set apiServer.key=k \
             --set-json 'config.mcp_servers.t.headers={"Authorization":"Bearer ${CHUDMAX_TICKETS_TOKEN}"}' > /dev/null
+      - name: "Webapp switch (off by default; loopback; exposed with a sign-in Secret; the guards)"
+        run: |
+          # OFF (the default): nothing about the Webapp renders.
+          helm template rel . --set apiServer.key=k > /tmp/hermes-wa-off.yaml
+          if grep -qi 'webapp' /tmp/hermes-wa-off.yaml; then
+            echo "::error::the default render mentions the Webapp"
+            exit 1
+          fi
+          # Loopback: the managed config pins enabled/host/port and telemetry
+          # off; no containerPort, no Service port, no sign-in env.
+          helm lint --strict . --set apiServer.key=k --set webapp.enabled=true
+          helm template rel . --set apiServer.key=k --set webapp.enabled=true > /tmp/hermes-wa-lb.yaml
+          grep -q 'kind: ConfigMap' /tmp/hermes-wa-lb.yaml
+          grep -q 'name: HERMES_MANAGED_DIR' /tmp/hermes-wa-lb.yaml
+          grep -q 'checksum/config:' /tmp/hermes-wa-lb.yaml
+          grep -qx '      host: 127.0.0.1' /tmp/hermes-wa-lb.yaml
+          grep -qx '      port: 9120' /tmp/hermes-wa-lb.yaml
+          grep -A2 'shared_metrics:' /tmp/hermes-wa-lb.yaml | grep -q 'enabled: false'
+          if grep -qE 'name: webapp|HERMES_DASHBOARD_BASIC_AUTH|public_url' /tmp/hermes-wa-lb.yaml; then
+            echo "::error::the loopback Webapp rendered a port, sign-in env or public_url"
+            exit 1
+          fi
+          # Exposed with a Secret: 0.0.0.0, the containerPort and the Service
+          # port named webapp, the sign-in env from the Secret (USERNAME
+          # required, the rest optional), still exactly one Service.
+          helm lint --strict . --set apiServer.key=k --set webapp.enabled=true \
+            --set webapp.expose=true --set webapp.auth.existingSecret=hermes-webapp-auth
+          helm template rel . --set apiServer.key=k --set webapp.enabled=true \
+            --set webapp.expose=true --set webapp.auth.existingSecret=hermes-webapp-auth > /tmp/hermes-wa-ex.yaml
+          grep -qx '      host: 0.0.0.0' /tmp/hermes-wa-ex.yaml
+          [ "$(grep -c -- '- name: webapp' /tmp/hermes-wa-ex.yaml)" = 2 ]
+          [ "$(grep -c '^kind: Service$' /tmp/hermes-wa-ex.yaml)" = 1 ]
+          for v in USERNAME PASSWORD PASSWORD_HASH SECRET; do
+            grep -q "key: HERMES_DASHBOARD_BASIC_AUTH_${v}\$" /tmp/hermes-wa-ex.yaml
+          done
+          [ "$(grep -c 'optional: true' /tmp/hermes-wa-ex.yaml)" = 3 ]
+          grep -q 'name: hermes-webapp-auth' /tmp/hermes-wa-ex.yaml
+          /tmp/kubeconform -strict -summary /tmp/hermes-wa-lb.yaml /tmp/hermes-wa-ex.yaml
+          # A release installed from 0.1.0 and upgraded with --reuse-values
+          # renders against values with no webapp (or config) block: that must
+          # render, and equal the default render (Webapp off).
+          helm template rel . --set apiServer.key=k --set webapp=null --set config=null > /tmp/hermes-wa-null.yaml
+          diff /tmp/hermes-wa-off.yaml /tmp/hermes-wa-null.yaml
+          # NEGATIVE guards, each by its message. neg <message> <helm args...>
+          neg() {
+            msg=$1; shift
+            if helm template rel . --set apiServer.key=k "$@" > /tmp/guard.out 2>&1; then
+              echo "::error::rendered but should fail ($msg): $*"
+              exit 1
+            fi
+            grep -qF "$msg" /tmp/guard.out
+          }
+          # expose without a sign-in Secret (upstream refuses to serve a
+          # non-loopback Webapp without a provider).
+          neg 'webapp.expose requires webapp.auth.existingSecret' \
+            --set webapp.enabled=true --set webapp.expose=true
+          # The chart owns webapp.enabled/host/port: config cannot set them,
+          # switch on or off (else config turns a listener on behind it).
+          neg 'config.webapp.enabled is chart-owned' --set config.webapp.enabled=true
+          neg 'config.webapp.host is chart-owned' --set config.webapp.host=0.0.0.0
+          neg 'config.webapp.port is chart-owned' --set webapp.enabled=true --set config.webapp.port=9300
+          # A non-loopback public_url with no Secret, in either mode (upstream
+          # turns sign-in on for it and exits the gateway without a provider).
+          neg 'config.webapp.public_url has a non-loopback host' \
+            --set webapp.enabled=true --set config.webapp.public_url=https://hermes.example.com
+          neg 'config.webapp.public_url has a non-loopback host' \
+            --set webapp.enabled=true --set config.webapp.public_url=http://127.0.0.2:9120
+          neg 'config.webapp.public_url is set but webapp.enabled is false' \
+            --set config.webapp.public_url=https://hermes.example.com
+          # One pod, one port space.
+          neg 'webapp.port must differ from apiServer.port' --set webapp.enabled=true --set webapp.port=8642
+          # POSITIVE: a loopback public_url, or any public_url with the Secret.
+          helm template rel . --set apiServer.key=k --set webapp.enabled=true \
+            --set config.webapp.public_url=http://127.0.0.1:19120 > /dev/null
+          helm template rel . --set apiServer.key=k --set webapp.enabled=true \
+            --set webapp.auth.existingSecret=hermes-webapp-auth \
+            --set config.webapp.public_url=https://hermes.example.com > /dev/null
+          # NEGATIVE: literal sign-in credentials in config are refused by key
+          # name, and the message never echoes the value.
+          for kv in config.dashboard.basic_auth.password=literal-not-allowed \
+                    config.dashboard.basic_auth.password_hash=literal-not-allowed \
+                    config.dashboard.basic_auth.secret=literal-not-allowed; do
+            if helm template rel . --set apiServer.key=k --set webapp.enabled=true \
+                --set "$kv" > /tmp/guard.out 2>&1; then
+              echo "::error::the literal-credential guard failed to fire on ${kv%%=*}"
+              exit 1
+            fi
+            grep -qF "${kv%%=*} must not carry a literal credential" /tmp/guard.out
+            if grep -qF 'literal-not-allowed' /tmp/guard.out; then
+              echo "::error::the guard echoed the value for ${kv%%=*}"
+              exit 1
+            fi
+          done
       - name: "pins (image.tag = v<appVersion>, vX.Y.Z; kind-smoke default; rendered label; CHANGELOG entry)"
         run: |
           APP=$(awk '/^appVersion:/ {print $2}' Chart.yaml | tr -d '"')
