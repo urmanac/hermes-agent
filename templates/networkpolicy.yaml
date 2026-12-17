@@ -1,0 +1,36 @@
+{{- if and .Values.networkPolicy .Values.networkPolicy.enabled }}
+{{- $wa := include "hermes-agent.webapp" . | fromJson }}
+{{- $np := .Values.networkPolicy }}
+{{- $apiFrom := (get ($np.apiServer | default dict) "from") | default list }}
+{{- $waFrom := (get ($np.webapp | default dict) "from") | default list }}
+# Ingress to the Hermes pod. Each port admits only the peers listed for it;
+# a port with no peers gets no rule, so nothing reaches it from another pod.
+# Egress is not restricted here. kubectl port-forward does not pass through
+# NetworkPolicy. Whether the kubelet's probes (from the node) and a proxy on
+# the host network count as allowed depends on the cluster's CNI (README).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "hermes-agent.fullname" . }}
+  labels:
+    {{- include "hermes-agent.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "hermes-agent.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  {{- $rules := list }}
+  {{- if and .Values.apiServer.enabled $apiFrom }}
+  {{- $rules = append $rules (dict "from" $apiFrom "ports" (list (dict "protocol" "TCP" "port" (int .Values.apiServer.port)))) }}
+  {{- end }}
+  {{- if and $wa.enabled $wa.expose $waFrom }}
+  {{- $rules = append $rules (dict "from" $waFrom "ports" (list (dict "protocol" "TCP" "port" (int $wa.port)))) }}
+  {{- end }}
+  {{- if $rules }}
+  ingress:
+    {{- toYaml $rules | nindent 4 }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+{{- end }}

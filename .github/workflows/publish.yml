@@ -17,7 +17,9 @@
 #              the Service port and the sign-in env from a Secret; expose
 #              without a Secret, config.webapp.enabled/host/port, a
 #              non-loopback public_url without a Secret and a port clash
-#              fail; no webapp block renders as off), the pins (image.tag = v<appVersion> shaped vX.Y.Z,
+#              fail; no webapp block renders as off), the 0.3.0 values (OIDC
+#              sign-in env, publicUrl, trusted proxies from a Secret, the
+#              NetworkPolicy, and their guards), the pins (image.tag = v<appVersion> shaped vX.Y.Z,
 #              the kind-smoke default, the rendered version label, a
 #              CHANGELOG entry), the public-default hygiene grep (no Qwen model in the
 #              public chart) and the LAN-address hygiene grep. The
@@ -246,6 +248,76 @@ jobs:
               exit 1
             fi
           done
+      - name: "Webapp OIDC, publicUrl, trusted proxies and NetworkPolicy (chart 0.3.0)"
+        run: |
+          neg() {
+            msg=$1; shift
+            if helm template rel . --set apiServer.key=k "$@" > /tmp/guard.out 2>&1; then
+              echo "::error::rendered but should fail ($msg): $*"
+              exit 1
+            fi
+            grep -qF "$msg" /tmp/guard.out
+          }
+          ON="--set webapp.enabled=true"
+          # OIDC exposed behind a proxy: the sign-in env from the Secret
+          # (ISSUER and CLIENT_ID required, CLIENT_SECRET and SCOPES optional),
+          # no basic-auth env, public_url and trusted_proxies in the managed
+          # config, one env var per proxy key, and the NetworkPolicy.
+          helm lint --strict . --set apiServer.key=k $ON --set webapp.expose=true \
+            --set webapp.auth.oidc.existingSecret=hermes-oidc --set webapp.publicUrl=https://hermes.example.com
+          helm template rel . --set apiServer.key=k $ON --set webapp.expose=true \
+            --set webapp.auth.oidc.existingSecret=hermes-oidc \
+            --set webapp.publicUrl=https://hermes.example.com \
+            --set webapp.trustedProxies.existingSecret=hermes-webapp-proxy \
+            --set 'webapp.trustedProxies.existingSecretKeys={PROXY_A,PROXY_B}' \
+            --set networkPolicy.enabled=true \
+            --set-json 'networkPolicy.webapp.from=[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"ingress"}}}]' \
+            > /tmp/hermes-oidc.yaml
+          for v in ISSUER CLIENT_ID CLIENT_SECRET SCOPES; do
+            grep -q "key: HERMES_DASHBOARD_OIDC_${v}\$" /tmp/hermes-oidc.yaml
+          done
+          [ "$(grep -c 'optional: true' /tmp/hermes-oidc.yaml)" = 2 ]
+          if grep -q 'HERMES_DASHBOARD_BASIC_AUTH' /tmp/hermes-oidc.yaml; then echo '::error::basic-auth env with OIDC'; exit 1; fi
+          grep -qx '      public_url: https://hermes.example.com' /tmp/hermes-oidc.yaml
+          grep -qxF '      - ${PROXY_A}' /tmp/hermes-oidc.yaml
+          grep -qxF '      - ${PROXY_B}' /tmp/hermes-oidc.yaml
+          grep -q 'key: PROXY_A$' /tmp/hermes-oidc.yaml
+          grep -q 'key: PROXY_B$' /tmp/hermes-oidc.yaml
+          grep -q 'name: hermes-webapp-proxy' /tmp/hermes-oidc.yaml
+          [ "$(grep -c '^kind: NetworkPolicy$' /tmp/hermes-oidc.yaml)" = 1 ]
+          grep -q 'port: 9120' /tmp/hermes-oidc.yaml
+          # The API server has no peers, so no rule for 8642 in the policy.
+          if sed -n '/^kind: NetworkPolicy$/,/^---/p' /tmp/hermes-oidc.yaml | grep -q 'port: 8642'; then echo '::error::8642 has a rule with no peers'; exit 1; fi
+          /tmp/kubeconform -strict -summary /tmp/hermes-oidc.yaml
+          # A NetworkPolicy with no peers anywhere admits nothing.
+          helm template rel . --set apiServer.key=k --set networkPolicy.enabled=true > /tmp/hermes-np.yaml
+          grep -q '^  ingress: \[\]$' /tmp/hermes-np.yaml
+          /tmp/kubeconform -strict -summary /tmp/hermes-np.yaml
+          # Off by default: the new values render nothing.
+          if grep -qE 'NetworkPolicy|HERMES_DASHBOARD_OIDC|trusted_proxies' /tmp/hermes-wa-off.yaml; then echo '::error::the default render has 0.3.0 objects'; exit 1; fi
+          # NEGATIVE guards.
+          neg 'set one sign-in provider' $ON --set webapp.expose=true \
+            --set webapp.auth.existingSecret=a --set webapp.auth.oidc.existingSecret=b
+          neg 'need webapp.enabled' --set webapp.auth.oidc.existingSecret=hermes-oidc
+          neg 'need webapp.enabled' --set webapp.publicUrl=https://hermes.example.com
+          neg 'need webapp.enabled' --set webapp.trustedProxies.existingSecret=p
+          neg 'webapp.publicUrl has a non-loopback host' $ON --set webapp.publicUrl=https://hermes.example.com
+          neg 'webapp.publicUrl must be an http:// or https:// address' $ON \
+            --set webapp.auth.oidc.existingSecret=o --set webapp.publicUrl=ftp://hermes.example.com
+          neg 'webapp.publicUrl must be an http:// or https:// address' $ON \
+            --set webapp.auth.oidc.existingSecret=o --set webapp.publicUrl=https://u:p@hermes.example.com
+          neg 'webapp.publicUrl and config.webapp.public_url are both set' $ON \
+            --set webapp.auth.oidc.existingSecret=o --set webapp.publicUrl=https://a.example.com \
+            --set config.webapp.public_url=https://b.example.com
+          neg 'config.dashboard.trusted_proxies is chart-owned' $ON \
+            --set webapp.trustedProxies.existingSecret=p --set 'config.dashboard.trusted_proxies={x}'
+          neg 'is not an env var name' $ON --set webapp.trustedProxies.existingSecret=p \
+            --set 'webapp.trustedProxies.existingSecretKeys={not-a-name}'
+          # POSITIVE: OIDC satisfies expose and a non-loopback config.webapp.public_url.
+          helm template rel . --set apiServer.key=k $ON --set webapp.expose=true \
+            --set webapp.auth.oidc.existingSecret=o > /dev/null
+          helm template rel . --set apiServer.key=k $ON --set webapp.auth.oidc.existingSecret=o \
+            --set config.webapp.public_url=https://hermes.example.com > /dev/null
       - name: "pins (image.tag = v<appVersion>, vX.Y.Z; kind-smoke default; rendered label; CHANGELOG entry)"
         run: |
           APP=$(awk '/^appVersion:/ {print $2}' Chart.yaml | tr -d '"')

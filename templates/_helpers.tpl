@@ -88,7 +88,11 @@ the defaults below, never a nil-pointer render failure. */}}
 {{- define "hermes-agent.webapp" -}}
 {{- $w := .Values.webapp | default dict -}}
 {{- $a := get $w "auth" | default dict -}}
-{{- dict "enabled" (get $w "enabled" | default false) "expose" (get $w "expose" | default false) "port" (ternary (get $w "port") 9120 (hasKey $w "port")) "existingSecret" (get $a "existingSecret" | default "") | toJson -}}
+{{- $o := get $a "oidc" | default dict -}}
+{{- $t := get $w "trustedProxies" | default dict -}}
+{{- $basic := get $a "existingSecret" | default "" -}}
+{{- $oidc := get $o "existingSecret" | default "" -}}
+{{- dict "enabled" (get $w "enabled" | default false) "expose" (get $w "expose" | default false) "port" (ternary (get $w "port") 9120 (hasKey $w "port")) "existingSecret" $basic "oidcSecret" $oidc "signIn" (or $basic $oidc | default "") "publicUrl" (get $w "publicUrl" | default "" | toString) "tpSecret" (get $t "existingSecret" | default "") "tpKeys" (get $t "existingSecretKeys" | default (list "HERMES_WEBAPP_TRUSTED_PROXY")) | toJson -}}
 {{- end -}}
 
 {{/* Whether the managed scope renders (the ConfigMap, HERMES_MANAGED_DIR, the
@@ -116,7 +120,22 @@ this is toYaml .Values.config unchanged. */}}
 {{- $_ := set $w "enabled" true -}}
 {{- $_ := set $w "host" (ternary "0.0.0.0" "127.0.0.1" (and $wa.expose true)) -}}
 {{- $_ := set $w "port" (int $wa.port) -}}
+{{- if $wa.publicUrl -}}
+{{- $_ := set $w "public_url" $wa.publicUrl -}}
+{{- end -}}
 {{- $_ := set $cfg "webapp" $w -}}
+{{- if $wa.tpSecret -}}
+{{- $d := dict -}}
+{{- if kindIs "map" (get $cfg "dashboard") -}}
+{{- $d = get $cfg "dashboard" -}}
+{{- end -}}
+{{- $refs := list -}}
+{{- range $k := $wa.tpKeys -}}
+{{- $refs = append $refs (printf "${%s}" $k) -}}
+{{- end -}}
+{{- $_ := set $d "trusted_proxies" $refs -}}
+{{- $_ := set $cfg "dashboard" $d -}}
+{{- end -}}
 {{- if not (hasKey $cfg "telemetry") -}}
 {{- $_ := set $cfg "telemetry" (dict "shared_metrics" (dict "enabled" false)) -}}
 {{- end -}}
@@ -150,7 +169,36 @@ space). */}}
 {{- if and $pub (not $w.enabled) -}}
 {{- fail "hermes-agent: config.webapp.public_url is set but webapp.enabled is false; turn the Webapp on with webapp.enabled or drop public_url" -}}
 {{- end -}}
+{{- $cd := get (.Values.config | default dict) "dashboard" -}}
+{{- if and (not $w.enabled) (or $w.publicUrl $w.oidcSecret $w.tpSecret) -}}
+{{- fail "hermes-agent: webapp.publicUrl, webapp.auth.oidc.existingSecret and webapp.trustedProxies.existingSecret need webapp.enabled; turn the Webapp on or drop them" -}}
+{{- end -}}
 {{- if $w.enabled -}}
+{{- if and $w.existingSecret $w.oidcSecret -}}
+{{- fail "hermes-agent: set one sign-in provider: webapp.auth.existingSecret (username/password) or webapp.auth.oidc.existingSecret (self-hosted OIDC), not both" -}}
+{{- end -}}
+{{- if and $w.publicUrl $pub -}}
+{{- fail "hermes-agent: webapp.publicUrl and config.webapp.public_url are both set; use webapp.publicUrl" -}}
+{{- end -}}
+{{- if and $w.publicUrl (not (regexMatch "^https?://[^/@[:space:]]+(/[^[:space:]]*)?$" $w.publicUrl)) -}}
+{{- fail "hermes-agent: webapp.publicUrl must be an http:// or https:// address with no credentials" -}}
+{{- end -}}
+{{- if and $w.publicUrl (not (regexMatch "(?i)^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/.*)?$" $w.publicUrl)) (not $w.signIn) -}}
+{{- fail "hermes-agent: webapp.publicUrl has a non-loopback host and there is no sign-in Secret (webapp.auth.existingSecret or webapp.auth.oidc.existingSecret); upstream turns sign-in on for it and exits the whole gateway (status 78) without a sign-in provider" -}}
+{{- end -}}
+{{- if $w.tpSecret -}}
+{{- if and (kindIs "map" $cd) (hasKey $cd "trusted_proxies") -}}
+{{- fail "hermes-agent: config.dashboard.trusted_proxies is chart-owned while webapp.trustedProxies.existingSecret is set; list the addresses in that Secret" -}}
+{{- end -}}
+{{- if not $w.tpKeys -}}
+{{- fail "hermes-agent: webapp.trustedProxies.existingSecretKeys must name at least one key" -}}
+{{- end -}}
+{{- range $k := $w.tpKeys -}}
+{{- if not (regexMatch "^[A-Za-z_][A-Za-z0-9_]*$" (toString $k)) -}}
+{{- fail (printf "hermes-agent: webapp.trustedProxies.existingSecretKeys entry %q is not an env var name" (toString $k)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if not (or (kindIs "float64" $w.port) (kindIs "int64" $w.port) (kindIs "int" $w.port)) -}}
 {{- fail "hermes-agent: webapp.port must be a port number (1-65535)" -}}
 {{- else if or (lt (int $w.port) 1) (gt (int $w.port) 65535) -}}
@@ -159,11 +207,11 @@ space). */}}
 {{- if and .Values.apiServer.enabled (eq (int $w.port) (int .Values.apiServer.port)) -}}
 {{- fail "hermes-agent: webapp.port must differ from apiServer.port" -}}
 {{- end -}}
-{{- if and $w.expose (not $w.existingSecret) -}}
-{{- fail "hermes-agent: webapp.expose requires webapp.auth.existingSecret (a Secret with HERMES_DASHBOARD_BASIC_AUTH_USERNAME and _PASSWORD or _PASSWORD_HASH, plus _SECRET); upstream forces sign-in on a non-loopback bind and refuses to serve the Webapp without a provider" -}}
+{{- if and $w.expose (not $w.signIn) -}}
+{{- fail "hermes-agent: webapp.expose requires webapp.auth.existingSecret (username/password: HERMES_DASHBOARD_BASIC_AUTH_USERNAME and _PASSWORD or _PASSWORD_HASH, plus _SECRET) or webapp.auth.oidc.existingSecret (self-hosted OIDC: HERMES_DASHBOARD_OIDC_ISSUER and _CLIENT_ID); upstream forces sign-in on a non-loopback bind and refuses to serve the Webapp without a provider" -}}
 {{- end -}}
-{{- if and $pub (not (regexMatch "(?i)^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/.*)?$" $pub)) (not $w.existingSecret) -}}
-{{- fail "hermes-agent: config.webapp.public_url has a non-loopback host and there is no webapp.auth.existingSecret; upstream turns sign-in on for it and exits the whole gateway (status 78) without a sign-in provider. Set webapp.auth.existingSecret or drop public_url" -}}
+{{- if and $pub (not (regexMatch "(?i)^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/.*)?$" $pub)) (not $w.signIn) -}}
+{{- fail "hermes-agent: config.webapp.public_url has a non-loopback host and there is no webapp.auth.existingSecret or webapp.auth.oidc.existingSecret; upstream turns sign-in on for it and exits the whole gateway (status 78) without a sign-in provider. Set a sign-in Secret or drop public_url" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
