@@ -69,7 +69,7 @@ CLUSTER="${CLUSTER:-chudmax-phase9}"
 RUNNER_TEMP="${RUNNER_TEMP:-/tmp}"
 NS="chudmax"
 KEY="phase9-kind-rehearsal-key-not-a-secret"
-HERMES_IMAGE="${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.0}"
+HERMES_IMAGE="${HERMES_IMAGE:-nousresearch/hermes-agent:v1.0.6}"
 FROM_IMAGE="${FROM_IMAGE:-}"
 WEB_IMAGE="ghcr.io/urmanac/chudmax/web:0.1.0"        # published by urmanac/chudmax-web, public post-flip
 # The mock's published port: the script probes it on 127.0.0.1 and kind reaches it
@@ -332,8 +332,8 @@ receipt "s6 stage2 boot complete (SOUL.md seeded, config.yaml in place)"
 # L84-87); the gateway's first state.db open moves schema_version
 # (persistence/sqlite/_schema_ddl.py SCHEMA_VERSION). Rehearsal values only;
 # key checks print names, never values.
-EXPECT_CONFIG_VERSION="${EXPECT_CONFIG_VERSION:-57}"  # v1.0.0: hermes_cli/config_defaults.py L2663
-EXPECT_STATE_VERSION="${EXPECT_STATE_VERSION:-35}"    # v1.0.0: persistence/sqlite/_schema_ddl.py L124
+EXPECT_CONFIG_VERSION="${EXPECT_CONFIG_VERSION:-59}"  # v1.0.6 (v1.0.0: 57, hermes_cli/config_defaults.py)
+EXPECT_STATE_VERSION="${EXPECT_STATE_VERSION:-35}"    # v1.0.0 and v1.0.6: persistence/sqlite/_schema_ddl.py
 EXPECT_FROM_STATE_VERSION="${EXPECT_FROM_STATE_VERSION:-33}"  # v0.23.5: _schema_ddl.py L74
 # The config schema the seed stamps: FROM_IMAGE's own (54 for v0.23.5, 56 for v0.23.6).
 SEED_CONFIG_VERSION="${SEED_CONFIG_VERSION:-54}"

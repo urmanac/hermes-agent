@@ -11,11 +11,11 @@ fullnameOverride: ""
 
 image:
   # Upstream's semver-tagged multi-arch image (amd64 + arm64 manifest list).
-  # v1.0.0 carries the managed scope that `config` (below) relies on. Its
-  # first boot migrates the PVC's config.yaml and state.db forward, one way
-  # (CHANGELOG 0.2.0): back up before upgrading.
+  # v1.0.6 (chart 0.3.0). Upgrading from v1.0.0 migrates the PVC's
+  # config.yaml 57 -> 59 on first boot, one way; state.db stays at 35
+  # (CHANGELOG 0.3.0). Take a `hermes backup` before upgrading.
   repository: nousresearch/hermes-agent
-  tag: "v1.0.0"
+  tag: "v1.0.6"
   pullPolicy: IfNotPresent
   # Pin by digest for exact deployments (digest wins over tag when set) —
   # upstream's own recommendation for deployments.
@@ -109,10 +109,10 @@ test:
 # config (above) and
 # telemetry.shared_metrics.enabled: false unless `config` declares a
 # telemetry block itself (Desktop's first-run screen can ask to turn it on).
-# The chart never sets webapp.public_url: a non-loopback public_url with no
-# sign-in provider makes the whole gateway exit (status 78), so a guard
-# refuses config.webapp.public_url with a non-loopback host unless
-# auth.existingSecret is set, and any public_url with the switch off.
+# webapp.publicUrl (below) sets webapp.public_url. A non-loopback public_url
+# with no sign-in provider makes the whole gateway exit (status 78), so a
+# guard refuses a non-loopback publicUrl (or config.webapp.public_url) unless
+# a sign-in Secret is set, and any of them with the switch off.
 # README "Webapp".
 webapp:
   # Explicit off: renders nothing new; the pod is identical to the chart
@@ -140,6 +140,49 @@ webapp:
     # config.webapp.public_url. In plain loopback mode upstream has no sign-in
     # and refuses password login, so the Secret is ignored there.
     existingSecret: ""
+    # Self-hosted OIDC instead of a password (chart 0.3.0): upstream's
+    # self-hosted provider, authorization code with PKCE, against any OIDC
+    # issuer (Pocket ID, Authentik, Keycloak, ...). A Secret whose keys are
+    # named like the env vars: HERMES_DASHBOARD_OIDC_ISSUER and
+    # HERMES_DASHBOARD_OIDC_CLIENT_ID (required), HERMES_DASHBOARD_OIDC_CLIENT_SECRET
+    # (optional; absent = public client, PKCE alone) and
+    # HERMES_DASHBOARD_OIDC_SCOPES (optional; default "openid profile email").
+    # Register <publicUrl>/auth/callback as the client's redirect URI. Hermes
+    # admits anyone the issuer signs in, as its one owner: restrict the client
+    # to the right people at the IdP. Set this or existingSecret, not both.
+    oidc:
+      existingSecret: ""
+  # The address a reverse proxy or tunnel serves the Webapp at, written to
+  # webapp.public_url (chart 0.3.0). Sign-in redirects come back to
+  # <publicUrl>/auth/callback. "" = unset. A non-loopback host needs a sign-in
+  # Secret (above).
+  publicUrl: ""
+  # The reverse proxy's addresses, for dashboard.trusted_proxies: Hermes honours
+  # X-Forwarded-For/-Proto only from these (plus loopback). Exact IPs or bounded
+  # CIDRs; upstream drops '*' and /0. Read from a Secret so a private address
+  # never lands in values: one key per address, each becomes an env var and a
+  # "${KEY}" entry in the managed config, which Hermes expands at load. A key
+  # missing from the Secret fails the pod's start. While set, the chart owns
+  # config.dashboard.trusted_proxies.
+  trustedProxies:
+    existingSecret: ""
+    existingSecretKeys:
+      - HERMES_WEBAPP_TRUSTED_PROXY
+
+# An ingress NetworkPolicy for the Hermes pod (chart 0.3.0), off by default.
+# Each port admits only the peers listed for it (NetworkPolicyPeer entries:
+# podSelector, namespaceSelector, ipBlock); a port with no peers gets no rule
+# and is closed to other pods. Egress is not restricted. kubectl port-forward
+# is not affected. The kubelet's probes on the API server port come from the
+# node; most CNIs admit node traffic to its own pods, but check yours before
+# closing that port (README "NetworkPolicy").
+networkPolicy:
+  enabled: false
+  apiServer:
+    from: []
+  # Used only when the Webapp is exposed.
+  webapp:
+    from: []
 
 # Declarative Hermes config (upstream's managed scope). Rendered as
 # config.yaml into a ConfigMap mounted read-only at /etc/hermes-managed and

@@ -7,6 +7,61 @@ the chart to `oci://ghcr.io/urmanac/hermes-agent:<version>`.
 
 ## [Unreleased]
 
+Chart `0.3.0`.
+
+### Added
+
+- `webapp.auth.oidc.existingSecret`: the Webapp's sign-in through upstream's
+  self-hosted OIDC provider (authorization code with PKCE) instead of a
+  password. A Secret whose keys are named like the env vars:
+  `HERMES_DASHBOARD_OIDC_ISSUER` and `HERMES_DASHBOARD_OIDC_CLIENT_ID`
+  (required), `HERMES_DASHBOARD_OIDC_CLIENT_SECRET` and
+  `HERMES_DASHBOARD_OIDC_SCOPES` (optional, `optional: true`; with no client
+  secret Hermes is a public client). It counts as the sign-in Secret for
+  `expose` and a non-loopback public URL. Setting it together with
+  `webapp.auth.existingSecret` fails the render. Hermes admits anyone the
+  issuer signs in, as its one owner: restrict the client at the IdP.
+- `webapp.publicUrl`: written to the managed config as `webapp.public_url`.
+  Must be an `http://` or `https://` address with no credentials; a
+  non-loopback host needs a sign-in Secret, as `config.webapp.public_url`
+  already did; setting both fails the render. `config.webapp.public_url`
+  keeps working.
+- `webapp.trustedProxies.existingSecret` and `existingSecretKeys` (default
+  `[HERMES_WEBAPP_TRUSTED_PROXY]`): the reverse proxy's addresses for
+  `dashboard.trusted_proxies`, read from a Secret so no private address is
+  kept in values. Each key becomes an env var (`secretKeyRef`, not optional)
+  and a `${KEY}` entry in the managed config, which Hermes expands when it
+  loads config. While set, `config.dashboard.trusted_proxies` is refused.
+- `networkPolicy` (off by default): an ingress NetworkPolicy for the pod.
+  `apiServer.from` and `webapp.from` list the peers each port admits; a port
+  with no peers gets no rule, so no other pod reaches it. Egress is not
+  restricted. With it off, nothing new renders. With `apiServer.from` empty,
+  the Helm test hook (a pod calling the API server) is refused too.
+- The `webapp.publicUrl`, `oidc` and `trustedProxies` values need
+  `webapp.enabled`; set with the switch off, the render fails.
+
+### Changed
+
+- Upstream image `v1.0.0` → `v1.0.6` (`image.tag`), and `appVersion`
+  `1.0.0` → `1.0.6`. `kind-smoke.sh` defaults to `v1.0.6` and expects config
+  schema 59.
+- Upgrade note for `v1.0.6`: its first boot migrates the PVC's
+  `config.yaml` from schema 57 (v1.0.0) to 59, one way. The two steps touch
+  only `voice.*`: an unset `voice.voice_chat_mode` is pinned to `chained`,
+  and a `voice.gpt_live.model` of `gpt-live-1` is removed. `state.db` stays
+  at schema 35. A v1.0.0 that later meets the 59 stamp logs that a newer
+  Hermes wrote it and does not migrate it. **Take a `hermes backup` before
+  upgrading**, and roll back by restoring it, not by reverting the tag.
+- With every new value at its default, the render differs from 0.2.0 only in
+  the `app.kubernetes.io/version` label (`"1.0.6"`) and the image tag.
+
+### Not yet tested
+
+- No kind run on `v1.0.6` yet, and `kind-smoke.sh` has no OIDC leg (it needs
+  an identity provider in the kind cluster). The OIDC, public URL,
+  trusted-proxy and NetworkPolicy values are checked by render tests in the
+  `validate` job only. kind's default CNI does not enforce NetworkPolicy.
+
 ## [v0.2.0] - 2026-12-09
 
 Chart `0.2.0`.

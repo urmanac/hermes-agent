@@ -25,7 +25,7 @@ community chart's PVC posture (this chart keeps the PVC on uninstall since
 bearer-key shape against this chart's contract (README "Which interface do we
 expose?").
 
-## The three questions this chart answers (receipts: 2026-11-26, upstream v0.23.4; the default is v1.0.0 since chart 0.2.0)
+## The three questions this chart answers (receipts: 2026-11-26, upstream v0.23.4; the default is v1.0.6 since chart 0.3.0)
 
 **1. Does upstream publish a semver-tagged multi-arch image? Yes.** Docker Hub
 `nousresearch/hermes-agent` publishes immutable version tags as multi-arch
@@ -72,7 +72,7 @@ the chart re-applies it to every pod, including one on a fresh volume.
 
 | Value | Default | Notes |
 |---|---|---|
-| `image.repository` / `tag` / `digest` | `nousresearch/hermes-agent` / `v1.0.0` / `""` | digest wins when set |
+| `image.repository` / `tag` / `digest` | `nousresearch/hermes-agent` / `v1.0.6` / `""` | digest wins when set |
 | `args` | `["gateway", "run"]` | the compose deployment shape (the main program of the image's s6 `/init`); rendered as container `args` so the image's entrypoint dispatcher stays — k8s `command` would replace it |
 | `apiServer.enabled` | `true` | the one Service + the probes render only with it |
 | `apiServer.port` | `8642` | Service + containerPort + probes |
@@ -86,7 +86,11 @@ the chart re-applies it to every pod, including one on a fresh volume.
 | `webapp.enabled` | `false` | the Webapp switch; off renders nothing new (README "Webapp"); the chart owns `webapp.enabled`/`host`/`port`, so `config.webapp` may not set them |
 | `webapp.port` | `9120` | the Webapp listener's port in the pod; must differ from `apiServer.port` |
 | `webapp.expose` | `false` | `false`: 127.0.0.1, port-forward only, no sign-in page (API clients with the session token); `true`: 0.0.0.0, a `webapp` port on the Service, sign-in required |
-| `webapp.auth.existingSecret` | `""` | Secret with the `HERMES_DASHBOARD_BASIC_AUTH_*` keys; required when `expose` or with a non-loopback `config.webapp.public_url`; ignored otherwise |
+| `webapp.auth.existingSecret` | `""` | Secret with the `HERMES_DASHBOARD_BASIC_AUTH_*` keys (username/password sign-in); a sign-in Secret is required when `expose` or with a non-loopback public URL; ignored otherwise |
+| `webapp.auth.oidc.existingSecret` | `""` | Secret with the `HERMES_DASHBOARD_OIDC_*` keys (self-hosted OIDC sign-in, chart 0.3.0); the other sign-in Secret; not both |
+| `webapp.publicUrl` | `""` | written to `webapp.public_url`: where a reverse proxy serves the Webapp; non-loopback needs a sign-in Secret |
+| `webapp.trustedProxies.existingSecret` / `existingSecretKeys` | `""` / `[HERMES_WEBAPP_TRUSTED_PROXY]` | the proxy's addresses for `dashboard.trusted_proxies`, one Secret key each |
+| `networkPolicy.enabled` / `apiServer.from` / `webapp.from` | `false` / `[]` / `[]` | an ingress NetworkPolicy; each port admits only its listed peers (README "NetworkPolicy") |
 | `securityContext` | `{}` | merged over `seccompProfile: RuntimeDefault` |
 | `test.enabled` | `true` | the Helm test hook (`/health` + bearer `/v1/models`) |
 
@@ -94,9 +98,9 @@ A render guard fails the template when `apiServer.enabled` but neither
 `apiServer.key` nor `apiServer.existingSecret` is set — the upstream API server
 refuses to run without a key, so a silent broken render is worse than a loud one.
 A second guard refuses literal credentials in `config` (below). The Webapp
-guards refuse `webapp.expose` without `webapp.auth.existingSecret`, the
-chart-owned keys under `config.webapp`, a non-loopback `public_url` without
-the Secret, and `webapp.port` equal to `apiServer.port` (below).
+guards refuse `webapp.expose` without a sign-in Secret, both sign-in Secrets
+at once, the chart-owned keys under `config.webapp`, a non-loopback public URL
+without a sign-in Secret, and `webapp.port` equal to `apiServer.port` (below).
 
 ## Declarative config (`config`, chart 0.2.0)
 
@@ -189,17 +193,16 @@ listener and does not change.
 |---|---|---|
 | Listens on | `127.0.0.1:<port>` in the pod | `0.0.0.0:<port>` |
 | Reached by | `kubectl port-forward` only; other pods and Services cannot reach a loopback socket | port-forward, or other pods through the chart's Service (port `webapp`) |
-| Sign-in | none, and no browser path through port-forward; API clients send the session token in `/opt/data/webapp/session-token` | required upstream (no off switch): username/password from `webapp.auth.existingSecret` |
+| Sign-in | none, and no browser path through port-forward; API clients send the session token in `/opt/data/webapp/session-token` | required upstream (no off switch): username/password from `webapp.auth.existingSecret`, or OIDC from `webapp.auth.oidc.existingSecret` |
 | Other protection | requests with a non-loopback `Host` header get 400 | the `Host` check is skipped on 0.0.0.0; only the sign-in protects it |
 | containerPort / Service port | none | `webapp` on both |
 
-`expose: true` without `webapp.auth.existingSecret` fails the render: upstream
+`expose: true` without a sign-in Secret fails the render: upstream
 refuses to serve a non-loopback Webapp without a sign-in provider (the gateway
 keeps running, the Webapp does not). The chart never adds a second Service:
 one named like `<release>-webapp` would inject `*_WEBAPP_SERVICE_*` variables
-into the pod. The chart renders no NetworkPolicy; with `expose: true`, any pod
-that can reach the Service reaches the sign-in page, so restrict it with your
-own policy if that matters. Upstream documents username/password sign-in for
+into the pod. With `expose: true` and no NetworkPolicy, any pod that can reach
+the Service reaches the sign-in page; `networkPolicy` (below) restricts it. Upstream documents username/password sign-in for
 trusted networks only; do not publish it to the internet.
 
 ### The sign-in Secret
@@ -317,15 +320,108 @@ kubectl -n <ns> rollout restart deploy/<name>
 
 A changed password (or secret) ends existing sessions.
 
-### `public_url`
+### Signing in with OIDC (chart 0.3.0)
 
-The chart never sets `webapp.public_url`. You may set `config.webapp.public_url`
-yourself (for a reverse proxy or tunnel), with one hard edge upstream: a
+Upstream's self-hosted provider is a plain OIDC relying party: it reads
+`<issuer>/.well-known/openid-configuration`, sends the browser to the
+issuer with PKCE (S256), and verifies the ID token against the issuer's keys.
+With no client secret it is a public client. Register a client at the IdP
+with the redirect URI `<webapp.publicUrl>/auth/callback`. Native apps sign
+in through the gateway, which brokers them (RFC 8252, a loopback redirect to
+the app), so the IdP sees only that one redirect URI. Whether a given mobile
+app offers this path for a self-hosted provider is up to the app.
+
+```sh
+kubectl -n <ns> create secret generic hermes-oidc \
+  --from-literal=HERMES_DASHBOARD_OIDC_ISSUER=https://id.example.com \
+  --from-literal=HERMES_DASHBOARD_OIDC_CLIENT_ID=<client id>
+# add HERMES_DASHBOARD_OIDC_CLIENT_SECRET for a confidential client,
+# HERMES_DASHBOARD_OIDC_SCOPES to change "openid profile email"
+```
+
+```yaml
+webapp:
+  enabled: true
+  expose: true
+  publicUrl: https://hermes.example.com
+  auth:
+    oidc:
+      existingSecret: hermes-oidc
+```
+
+**Hermes admits everyone the issuer signs in, and each of them acts as
+Hermes's one owner** (chats, memory, terminal). Restrict the client to the
+right people at the IdP (an allowed group). The pod must reach the issuer
+over HTTPS to fetch its discovery document and keys. Sessions survive a pod
+restart: the browser credential and the native apps' tokens are kept under
+`/opt/data/webapp/` on the PVC, and the OIDC tokens are the issuer's own.
+`hermes webapp --sign-out` (exec) ends every session.
+
+### Behind a reverse proxy: `publicUrl` and `trustedProxies`
+
+Hermes honours `X-Forwarded-For` and `X-Forwarded-Proto` only from loopback
+and the addresses in `dashboard.trusted_proxies`. Behind an in-cluster proxy
+(Traefik, nginx) list the address the proxy's connections come from, as an
+exact IP or a narrow CIDR; a range that also covers ordinary pods lets them
+forge those headers. The chart reads them from a Secret, one key per
+address, so a private address never lands in values:
+
+```sh
+kubectl -n <ns> create secret generic hermes-webapp-proxy \
+  --from-literal=HERMES_WEBAPP_TRUSTED_PROXY=<proxy address>
+```
+
+```yaml
+webapp:
+  trustedProxies:
+    existingSecret: hermes-webapp-proxy
+    # existingSecretKeys: [HERMES_WEBAPP_TRUSTED_PROXY, ANOTHER_KEY]
+```
+
+Each key becomes an env var and a `${KEY}` entry in the managed config's
+`dashboard.trusted_proxies`; Hermes expands it when it loads config. A key
+missing from the Secret stops the pod from starting. With a wrong address
+the forwarded headers are ignored (Hermes logs its trusted proxies at
+start). A proxy on the host network may connect from the node's address or
+from the node's address on the pod network, depending on the CNI; the
+Webapp's access log shows which.
+
+### NetworkPolicy (chart 0.3.0)
+
+```yaml
+networkPolicy:
+  enabled: true
+  webapp:
+    from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: traefik
+  apiServer:
+    from: []   # no rule: no other pod reaches the API server
+```
+
+One ingress policy selects the Hermes pod. A port with peers admits only
+them; a port without gets no rule. Egress is not restricted. Two things
+depend on the CNI and should be checked on your cluster: the kubelet's
+probes (on `apiServer.port`) come from the node, and a proxy on the host
+network is not an ordinary pod. Most CNIs admit a node's own traffic to its
+pods; some match a host-network pod by its node address. `kubectl
+port-forward` is not affected. The Helm test hook's pod calls the API server from another
+pod, so `helm test` fails while `apiServer.from` admits nothing; list a peer
+for it, or run the test with the policy off.
+
+### `public_url` through `config`
+
+`webapp.publicUrl` (above) is the value to use. You may instead set
+`config.webapp.public_url` yourself (not both), with one hard edge upstream: a
 `public_url` whose host is not loopback turns sign-in on even on a loopback
 bind, and with no sign-in provider the **whole gateway exits** (status 78),
 API server and messaging included, not just the Webapp. So the chart refuses
-the render for a `public_url` whose host is not `localhost`, `127.0.0.1` or
-`[::1]` unless `webapp.auth.existingSecret` is set, in either mode. A provider
+the render for a public URL whose host is not `localhost`, `127.0.0.1` or
+`[::1]` unless a sign-in Secret is set, in either mode. A provider
 configured some other way (in the PVC's `config.yaml`, or an OAuth plugin) is
 invisible to the chart; set the Secret anyway, or leave `public_url` unset.
 `config.webapp.public_url` with `webapp.enabled: false` is refused too.

@@ -8,8 +8,8 @@ description: >-
   no host mounts. Optional declarative config through upstream's managed
   scope (a read-only ConfigMap overlay). Published from urmanac/hermes-agent.
 type: application
-version: 0.2.0
-appVersion: "1.0.0"
+version: 0.3.0
+appVersion: "1.0.6"
 
 # GHCR links the published chart package to this repo via the source annotation.
 # The license annotations cover the chart itself (LICENSE, NOTICE). The upstream

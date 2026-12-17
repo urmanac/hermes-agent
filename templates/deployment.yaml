@@ -98,6 +98,38 @@ spec:
                   optional: true
             {{- end }}
             {{- end }}
+            {{- if and $wa.enabled $wa.oidcSecret }}
+            # The Webapp's self-hosted OIDC sign-in (upstream's self-hosted
+            # provider: authorization code with PKCE; no client secret = public
+            # client), read from the operator's Secret at container start.
+            {{- range list "ISSUER" "CLIENT_ID" }}
+            - name: HERMES_DASHBOARD_OIDC_{{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $wa.oidcSecret }}
+                  key: HERMES_DASHBOARD_OIDC_{{ . }}
+            {{- end }}
+            {{- range list "CLIENT_SECRET" "SCOPES" }}
+            - name: HERMES_DASHBOARD_OIDC_{{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $wa.oidcSecret }}
+                  key: HERMES_DASHBOARD_OIDC_{{ . }}
+                  optional: true
+            {{- end }}
+            {{- end }}
+            {{- if and $wa.enabled $wa.tpSecret }}
+            # The reverse proxy's addresses for dashboard.trusted_proxies: the
+            # managed config lists "${<key>}" per key and Hermes expands them
+            # from these variables. A missing key fails the pod's start.
+            {{- range $k := $wa.tpKeys }}
+            - name: {{ $k }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $wa.tpSecret }}
+                  key: {{ $k }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
