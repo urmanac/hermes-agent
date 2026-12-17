@@ -7,6 +7,8 @@ the chart to `oci://ghcr.io/urmanac/hermes-agent:<version>`.
 
 ## [Unreleased]
 
+## [v0.3.0] - 2026-12-16
+
 Chart `0.3.0`.
 
 ### Added
